@@ -125,6 +125,7 @@ PLUGIN:
 	ld	hl,v_remain   : call inc32
 	ld	hl,v_remain   : call inc32
 	ld	hl,v_free     : call zero32
+	ld	hl,v_badclus  : call zero32
 	ld	hl,v_fatmis   : call zero32
 	ld	hl,v_cursec   : ld de,v_fatstart   : call copy32
 	; всего FAT-секторов (для прогресса) = (totalClusters+2+127) >> 7
@@ -164,6 +165,13 @@ PLUGIN:
 	jr	nz,.notfree
 	push	bc : ld hl,v_free : call inc32 : pop bc	; запись == 0 -> кластер свободен
 .notfree
+	; bad-кластер (0x?FFFFF7)? занят легально (пометка, не потеря) -> учесть отдельно,
+	; иначе размерный метод посчитал бы его lost (проверка байтов как в free_window)
+	ld	a,(ix+0) : cp #F7 : jr nz,.notbadc
+	ld	a,(ix+1) : cp #FF : jr nz,.notbadc
+	ld	a,(ix+2) : cp #FF : jr nz,.notbadc
+	push	bc : ld hl,v_badclus : call inc32 : pop bc
+.notbadc
 	push	bc : ld hl,v_remain : call dec32 : pop bc
 	ld	a,(v_remain) : ld hl,v_remain+1 : or (hl) : inc hl : or (hl) : inc hl : or (hl)
 	jr	z,.fat_done			; обработали все записи
@@ -195,6 +203,7 @@ PLUGIN:
 
 	; --- потерянные кластеры = allocated - expected-used (размерный метод) ---
 	ld	hl,v_expused   : ld de,v_dirclus    : call add32	; + кластеры каталогов
+	ld	hl,v_expused   : ld de,v_badclus    : call add32	; + bad-кластеры (заняты легально, не lost)
 	ld	hl,v_allocated : ld de,v_allocunits : call copy32
 	ld	hl,v_allocated : ld de,v_free       : call sub32	; allocated = всего - свободно
 	ld	hl,v_lost : ld de,v_allocated : call copy32
@@ -233,6 +242,7 @@ PLUGIN:
 	call	chk_space				; SPACE -> опциональный deep check (cross-link + bad-size)
 	jr	z,.noSP
 	call	detect_walk				; живой прогресс "Deep check: NN% [бар]"
+	ld	hl,v_lost : ld de,txt_lost : ld b,11 : call fmt_dec32	; lost уточнён bitmap-методом
 	ld	a,1 : ld (deep_done),a
 	call	compose_tail
 	call	draw_report
@@ -750,6 +760,8 @@ read_fat_next:
 ;   и файлов, у которых длина цепочки != ceil(размер/кластер) (v_sizemis).
 ;   Оконный, как ремонт (bitmap «владения» ловит двойной claim в пределах окна);
 ;   сверка длины-vs-размера — только в первом окне. Порт логики dosfstools check.c.
+;   Попутно УТОЧНЯЕТ v_lost bitmap-методом (free_window в счётном режиме): размерная
+;   оценка скана завышает lost на хвосты bad-size-файлов (цепочка длиннее размера).
 ;---------------------------------------------------------------
 detect_walk:
 	ld	hl,s_checking : ld (prog_lbl),hl		; метка прогресса ("Deep check:")
@@ -758,10 +770,12 @@ detect_walk:
 	xor	a : ld (q_overflow),a
 	ld	hl,v_xlink   : call zero32
 	ld	hl,v_sizemis : call zero32
+	ld	hl,v_lostbm  : call zero32
 	ld	hl,v_dscan   : call zero32
-	; знаменатель прогресса = достижимые кластеры * число окон
+	; знаменатель прогресса = (достижимые кластеры + FAT-сектора счётного прохода) * число окон
 	ld	hl,v_reach  : ld de,v_allocated : call copy32
 	ld	hl,v_reach  : ld de,v_lost      : call sub32	; reachable = allocated - lost
+	ld	hl,v_reach  : ld de,c_freesec   : call add32	; + FAT-секторов счётного прохода на окно
 	ld	hl,v_dtotal : call zero32
 	ld	hl,v_winlo  : call zero32
 .cntw	ld	hl,v_tmp : ld de,v_allocunits : call copy32
@@ -787,10 +801,17 @@ detect_walk:
 	call	dir_walk				; пометка+детект в пределах этого окна
 	xor	a : ld (walk_mode),a
 	ld	(detect_w0),a				; в последующих окнах — только cross-link
+	ld	a,1 : ld (fw_count),a
+	call	free_window				; счётный проход (без записи): lost окна -> v_lostbm
+	xor	a : ld (fw_count),a
 	ld	hl,v_winlo : ld de,c_window : call add32
 	jp	.win
 .done
 	ld	a,SCR_PAGE : call MNGC_PL		; вернуть текстовый экран WC в #C000
+	; уточнить v_lost bitmap-методом. При переполнении BFS-очереди карта достижимости
+	; неполная (счёт завысил бы lost) -> оставить размерную оценку скана.
+	ld	a,(q_overflow) : or a : ret nz
+	ld	hl,v_lost : ld de,v_lostbm : call copy32
 	ret
 
 ;---------------------------------------------------------------
@@ -921,6 +942,7 @@ repair_lost:
 	ld	a,1 : ld (prog_hasm),a				; показывать процент + бар
 	ld	a,1 : ld (prog_swap),a				; страница bitmap будет в #C000 -> редрав свопает экран
 	xor	a : ld (q_overflow),a : ld (repair_aborted),a
+	ld	(fw_count),a				; ремонт реально освобождает (не счётный режим)
 	ld	hl,v_dscan : call zero32
 	ld	hl,v_recovered : call zero32
 	; знаменатель прогресса M = (достижимые + FAT-секторов-на-окно) * число_окон
@@ -969,6 +991,7 @@ repair_lost:
 ; free_window - в пределах [winlo, winlo+WINDOW): обнулить запись FAT
 ;   (в FAT0 и FAT1) каждого занятого, валидного, не-bad, недостижимого
 ;   кластера; v_recovered += количество освобождённых.
+;   fw_count=1 (deep check): только подсчёт в v_lostbm, БЕЗ изменения FAT.
 ;---------------------------------------------------------------
 free_window:
 	; первый FAT-сектор = fatstart + (winlo>>7); его первый кластер = (winlo>>7)<<7
@@ -1019,8 +1042,11 @@ free_window:
 	pop	bc
 	jr	c,.fnext						; вне окна (не должно случаться)
 	jr	nz,.fnext						; достижим -> оставить
-	; ПОТЕРЯН -> освободить
-	xor	a : ld (ix+0),a : ld (ix+1),a : ld (ix+2),a : ld (ix+3),a
+	; ПОТЕРЯН -> освободить (или только посчитать в счётном режиме deep check)
+	ld	a,(fw_count) : or a : jr z,.dofree
+	push	bc : ld hl,v_lostbm : call inc32 : pop bc
+	jr	.fnext
+.dofree	xor	a : ld (ix+0),a : ld (ix+1),a : ld (ix+2),a : ld (ix+3),a
 	ld	a,1 : ld (fw_dirty),a
 	push	bc : ld hl,v_recovered : call inc32 : pop bc
 .fnext
@@ -1441,7 +1467,8 @@ v_tmp		ds	4		; временная 32-битная (общая)
 v_tmp2		ds	4		; временная 32-битная (вторая)
 v_expused	ds	4		; ожидаемо занято кластеров (по размерам файлов + каталоги)
 v_allocated	ds	4		; занято кластеров = всего - свободно
-v_lost		ds	4		; потерянных кластеров (allocated - expused)
+v_lost		ds	4		; потерянных кластеров (скан: allocated - expused; после deep check — bitmap-метод)
+v_badclus	ds	4		; bad-кластеров (0x?FFFFF7): заняты легально, в lost не входят
 v_csm1		ds	4		; clusterSize - 1 (для округления вверх)
 v_fatmis	ds	4		; различающихся секторов зеркала FAT (backup-FAT mismatches)
 v_fat1sec	ds	4		; абсолютный сектор соответствующего сектора FAT1
@@ -1502,6 +1529,8 @@ v_fwc		ds	4			; free_window: текущий рассматриваемый кл�
 v_fw1		ds	4			; free_window: соответствующий сектор FAT1 (для записи)
 fw_seccnt	dw	0			; FAT-секторов на окно (до 1024 для 131072) — нужно 16 бит
 fw_dirty	db	0			; free_window: текущий FAT-сектор менялся -> записать
+fw_count	db	0			; 1 = free_window только считает lost (deep check), FAT не трогает
+v_lostbm	ds	4			; lost по bitmap-методу (накапливается счётными проходами deep check)
 c128		db	128,0,0,0		; константа 128 (записей FAT в секторе)
 c_window	db	WINDOW_CLUSTERS & 255, (WINDOW_CLUSTERS >> 8) & 255, (WINDOW_CLUSTERS >> 16) & 255, (WINDOW_CLUSTERS >> 24) & 255	; размер окна в кластерах (32-бит)
 c_freesec	db	(WINDOW_CLUSTERS/128) & 255, ((WINDOW_CLUSTERS/128) >> 8) & 255, 0, 0	; FAT-секторов скана на окно
