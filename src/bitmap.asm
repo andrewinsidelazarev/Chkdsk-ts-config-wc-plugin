@@ -1,5 +1,5 @@
 ;//////////////////////////////////////////////////////////////
-;//  bitmap.a80 — оконный bitmap «достижимых кластеров» + обход FAT-цепочек.
+;//  bitmap.asm — оконный bitmap «достижимых кластеров» + обход FAT-цепочек.
 ;//
 ;//  Bitmap отмечает, какие кластеры заняты живыми файлами/каталогами. Полный
 ;//  bitmap на весь том велик (на 201566 кластеров ~25 КБ), а адресное окно — 16 КБ,
@@ -75,6 +75,8 @@ bm_test:
 ;--- fat_next_cached: v_markclus = FAT[v_markclus], через буфер fat_buf с
 ;    одно-секторным кэшем (v_fatcache). Вых: CF=1 если EOC/невалидно (конец цепочки).
 fat_next_cached:
+	call	markclus_valid
+	ret	c
 	; нужный FAT-сектор = fatstart + (markclus >> 7)
 	ld	hl,v_tmp : ld de,v_markclus : call copy32
 	ld	b,7
@@ -106,7 +108,24 @@ fat_next_cached:
 	ld	a,(v_markclus+3) : or a : jr nz,.ok
 	ld	a,(v_markclus+0) : cp 2 : jr nc,.ok
 	scf : ret					; кластер < 2 -> невалидно (стоп)
-.ok	or a : ret
+.ok	call	markclus_valid
+	ret	c					; кластер за пределами тома -> стоп
+	or a : ret
+
+;--- markclus_valid: CF=1 если v_markclus вне 2..totalClusters+1.
+markclus_valid:
+	ld	a,(v_markclus+1) : or a : jr nz,.max
+	ld	a,(v_markclus+2) : or a : jr nz,.max
+	ld	a,(v_markclus+3) : or a : jr nz,.max
+	ld	a,(v_markclus+0) : cp 2 : jr c,.bad
+.max	ld	hl,v_tmp2 : ld de,v_allocunits : call copy32
+	ld	hl,v_tmp2 : call inc32
+	ld	hl,v_tmp2 : ld de,v_markclus : call sub32
+	ld	a,(v_tmp2+3) : cp #10 : jr nc,.bad
+	or	a
+	ret
+.bad	scf
+	ret
 
 ;--- bm_mark_xlink: как bm_set, но если бит был УЖЕ установлен — кластер занят
 ;    второй цепочкой -> перекрёстная ссылка/петля: v_xlink++ (детект, режим 2).

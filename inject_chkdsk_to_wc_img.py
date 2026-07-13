@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import struct
+import mmap
 from pathlib import Path
 
 ATTR_READ_ONLY = 0x01
@@ -65,7 +66,8 @@ def fits_83(name: str) -> bool:
 class Fat32Image:
     def __init__(self, path: Path):
         self.path = path
-        self.data = bytearray(path.read_bytes())
+        self._file = open(path, "r+b")
+        self.data = mmap.mmap(self._file.fileno(), 0)
         self.bps = le16(self.data, 11)
         self.spc = self.data[13]
         self.reserved = le16(self.data, 14)
@@ -84,7 +86,10 @@ class Fat32Image:
 
     def set_fat(self, c, value):
         for fat in range(self.fats):
-            put32(self.data, self.fat_offset(c, fat), value)
+            off = self.fat_offset(c, fat)
+            old_val = le32(self.data, off)
+            new_val = (old_val & 0xF0000000) | (value & 0x0FFFFFFF)
+            put32(self.data, off, new_val)
 
     def cluster_chain(self, start):
         chain, cur = [], start
@@ -258,7 +263,9 @@ class Fat32Image:
         return self.read_chain(ent["cluster"])[:ent["size"]]
 
     def save(self):
-        self.path.write_bytes(self.data)
+        self.data.flush()
+        self.data.close()
+        self._file.close()
 
 
 def register_in_ini(image: Fat32Image, wc_cluster: int) -> str:
@@ -282,7 +289,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--img", default=r"C:\Users\Администратор\Desktop\Unreal\wc.img",
                     help="wc.img path (modified in place)")
-    ap.add_argument("--wmf", default=str(here / "src" / "CHKDSK.WMF"),
+    ap.add_argument("--wmf", default=str(here / "CHKDSK.WMF"),
                     help="built plugin to inject")
     args = ap.parse_args()
 

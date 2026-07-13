@@ -1,5 +1,5 @@
 ;//////////////////////////////////////////////////////////////
-;//  sd_zc.a80 — автономный сырой доступ к SD-карте через Z-Controller (SPI).
+;//  sd_zc.asm — автономный сырой доступ к SD-карте через Z-Controller (SPI).
 ;//
 ;//  Порт пути чтения/записи из штатного драйвера WC (DSDZC.ASM). Карта уже
 ;//  проинициализирована и том смонтирован самим Wild Commander, поэтому здесь
@@ -13,17 +13,28 @@
 
 SD_CONF		equ	#77		; порт конфигурации / выбора карты (chip-select)
 SD_DATA		equ	#57		; порт данных SPI (чтение/запись байта)
-SD_SDBSF	equ	#6015		; глобал WC (#6000+21): флаг блочной адресации
+SD_SDBSF	equ	#6015		; глобал WC (#6000+21): флаг блочной адресации SD1
+SD_SDBSF2	equ	SD_SDBSF+1	; флаг блочной адресации SD2
 SD_CMD18	equ	%01000000+18	; CMD18 — чтение нескольких блоков (multi-block read)
 SD_CMD25	equ	%01000000+25	; CMD25 — запись нескольких блоков (multi-block write)
 SD_CMD12	equ	%01000000+12	; CMD12 — стоп передачи (после multi-block)
 SD_CS1		equ	%00000001	; маска chip-select: выбрать карту SD1
+SD_CS2		equ	%00001011	; маска chip-select: выбрать карту SD2
 
 ;--- sd_init: запомнить режим адресации (SDBSF: !=0 — блочная, 0 — байтовая).
 ;    Поддерживаются оба режима; WC/Unreal на этом томе использует адресацию по
 ;    флагу из BPB/глобала. Вызывается один раз перед работой.
-sd_init:
+zc_sd_init:
+	ld	a,SD_CS1
+	ld	(sd_cs_mask),a
 	ld	a,(SD_SDBSF)
+	ld	(sd_blkt),a
+	ret
+
+zc_sd_init2:
+	ld	a,SD_CS2
+	ld	(sd_cs_mask),a
+	ld	a,(SD_SDBSF2)
 	ld	(sd_blkt),a
 	ret
 
@@ -31,23 +42,23 @@ sd_init:
 ;    вход:  HL = LBA (младшие 16 бит), DE = LBA (старшие 16 бит)  [LBA 32-битный]
 ;           IX = адрес буфера-приёмника (512 байт)
 ;    выход: CF = 1 при ошибке
-sd_read_sector:
+zc_sd_read_sector:
 	ld	(sd_lba+0),hl
 	ld	(sd_lba+2),de
 	push	ix
 	pop	hl			; HL = буфер-приёмник
 	ld	a,1			; счётчик секторов = 1
-	exa				; счётчик -> A'  (приём из DSDZC: счётчик переживает поллинг)
+	ex af,af'			; счётчик -> A'  (приём из DSDZC: счётчик переживает поллинг)
 	call	sd_cmd18
 	jr	nz,.err
-	exa				; A = счётчик
+	ex af,af'			; A = счётчик
 .rd1
-	exa				; счётчик -> A' (безопасно через WTDO/READS)
+	ex af,af'			; счётчик -> A' (безопасно через WTDO/READS)
 .wtok	call	sd_wtdo
 	cp	#FE
 	jr	nz,.wtok		; ждать data-token #FE (начало данных)
 	call	sd_reads		; прочитать 512 байт -> (HL), HL += 512
-	exa				; A = счётчик
+	ex af,af'			; A = счётчик
 	dec	a
 	jr	nz,.rd1
 	call	sd_cmd12
@@ -129,7 +140,7 @@ sd_csh:
 ;--- chip select low (выбрать карту) + такт, затем дождаться готовности
 sd_csl:
 	push	bc : push af
-	ld	bc,SD_CONF : ld a,SD_CS1 : out (c),a
+	ld	bc,SD_CONF : ld a,(sd_cs_mask) : out (c),a
 	ld	bc,SD_DATA : ld a,#FF : out (c),a
 	pop	af : pop bc
 	jp	sd_wait
@@ -178,22 +189,22 @@ sd_resp:
 
 ;--- sd_write_sector: записать один сектор 512 байт (порт DSDZC SDDSE)
 ;    вход: HL = LBA младшие16, DE = LBA старшие16, IX = адрес буфера-источника (512 байт)
-sd_write_sector:
+zc_sd_write_sector:
 	ld	(sd_lba+0),hl
 	ld	(sd_lba+2),de
 	push	ix
 	pop	hl			; HL = буфер-источник
 	ld	a,1			; счётчик секторов = 1
-	exa
+	ex af,af'
 	ld	a,SD_CMD25
 	call	sd_cmdz			; CMD25 (multi-block write)
 	call	sd_wait
-	exa
+	ex af,af'
 .wr1
-	exa
+	ex af,af'
 	call	sd_savds		; data-token + 512 байт + CRC
 	call	sd_dresp		; data-response + ожидание busy
-	exa
+	ex af,af'
 	dec	a
 	jr	nz,.wr1
 	ld	bc,SD_DATA
@@ -201,6 +212,7 @@ sd_write_sector:
 	call	sd_snb
 	call	sd_wtby
 	call	sd_csh
+	or	a
 	ret
 
 ;--- послать один блок данных: токен #FC + 512 байт (из HL) + 2 байта CRC
@@ -227,3 +239,4 @@ sd_dresp:
 ;--- состояние драйвера ---
 sd_lba		ds	4		; текущий LBA (32 бита), задаётся read/write
 sd_blkt		db	0		; режим адресации: !=0 блочный, 0 байтовый (из sd_init)
+sd_cs_mask	db	SD_CS1		; текущий chip-select SD1/SD2

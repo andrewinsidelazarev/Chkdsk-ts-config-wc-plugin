@@ -1,5 +1,5 @@
 ;//////////////////////////////////////////////////////////////
-;//  chkdsk.a80 — плагин ChkDsk FAT32 для Wild Commander (TS-Conf).
+;//  chkdsk.asm — плагин ChkDsk FAT32 для Wild Commander (TS-Conf).
 ;//
 ;//  Основной код: проверка тома (BPB, геометрия, скан свободных кластеров,
 ;//  сверка копий FAT) и ремонт (потерянные кластеры, зеркало FAT, заголовок,
@@ -13,19 +13,46 @@
 ;//////////////////////////////////////////////////////////////
 
 CONTENT_POS	equ	#0101		; координаты TXTPR (Y,X) для содержимого окна (внутри рамки)
+WCWIN_X		equ	16
+WCWIN_Y		equ	4
+SCAN_BAR_D	equ	7		; строка процентного прогресса внутри CONTENT_POS
+SCAN_BAR_E	equ	2		; #0E центрирует 41 знак в окне шириной 46: (46-41)/2
+SCAN_BAR_ADDR equ	#C000 + ((WCWIN_Y + SCAN_BAR_D) * 256) + (WCWIN_X + SCAN_BAR_E)
 
 PLUGIN:
-	di				; защитить SPI-транзакцию от прерываний
-	call	sd_init			; запомнить режим адресации SD (блочный/байтовый)
+	push	ix
+	ld	a,#01			; отключить обновление времени на TXT-экране на время плагина
+	call	INT_PL
+	pop	ix
+	call	init_titles		; показать в заголовке устройство активной панели (IX+29)
+	di				; защитить дисковую транзакцию от прерываний
+	call	sd_init			; запомнить и замапить драйвер текущей панели
+	jp	c,.err_read
 
-	; --- прочитать сектор 0 (загрузочный/MBR) ---
+	; --- основной путь: BPB именно раздела, уже смонтированного активной панелью WC ---
+	; ADDTOP снят из персональной driver-page панели до DOS_SWP. Это важно, когда на
+	; устройстве несколько FAT32-разделов: повторный поиск «первого FAT32» проверял
+	; не тот том, который пользователь видит в панели.
+	ld	a,(wc_mount_valid)
+	or	a
+	jr	z,.scan_mbr
+	ld	hl,part_lba : ld de,wc_mount_lba : call copy32
+	ld	hl,(part_lba+0)
+	ld	de,(part_lba+2)
+	ld	ix,sector_buf
+	call	sd_read_sector
+	jp	c,.err_read
+	jr	.bpb_ready
+
+	; --- резервный путь: несмонтированная панель, найти первый FAT32 в MBR ---
+.scan_mbr
 	ld	hl,0
 	ld	de,0
 	ld	ix,sector_buf
 	call	sd_read_sector
 	jp	c,.err_read
 
-	; --- найти BPB раздела FAT32 (просмотр таблицы разделов MBR) ---
+	ld	hl,part_lba : call zero32	; по умолчанию superfloppy: BPB/FAT относительно сектора 0
 	ld	ix,sector_buf+446
 	ld	b,4
 .pscan
@@ -56,6 +83,24 @@ PLUGIN:
 	ld	a,(sector_buf+12) : cp 2  : jp nz,.err_nofat	; байт/сектор: старший = 2 -> 512
 	ld	a,(sector_buf+22) : or a  : jp nz,.err_nofat	; FATSz16 = 0 (для FAT32)
 	ld	a,(sector_buf+23) : or a  : jp nz,.err_nofat
+	; Поля, которые ниже участвуют в циклах/делении, обязаны быть ненулевыми.
+	ld	a,(sector_buf+13)
+	cp	1 : jr z,.spc_ok
+	cp	2 : jr z,.spc_ok
+	cp	4 : jr z,.spc_ok
+	cp	8 : jr z,.spc_ok
+	cp	16 : jr z,.spc_ok
+	cp	32 : jr z,.spc_ok
+	cp	64 : jr z,.spc_ok
+	cp	128 : jp nz,.err_nofat			; SecPerClus — степень двойки 1..128
+.spc_ok
+	ld	a,(sector_buf+14) : ld hl,sector_buf+15 : or (hl) : jp z,.err_nofat	; RsvdSecCnt
+	ld	a,(sector_buf+16) : or a : jp z,.err_nofat				; NumFATs
+	cp	3 : jp nc,.err_nofat						; ремонт безопасно поддерживает 1 или 2 FAT
+	ld	a,(sector_buf+36) : ld hl,sector_buf+37 : or (hl) : inc hl : or (hl) : inc hl : or (hl)
+	jp	z,.err_nofat							; FATSz32
+	ld	a,(sector_buf+32) : ld hl,sector_buf+33 : or (hl) : inc hl : or (hl) : inc hl : or (hl)
+	jp	z,.err_nofat							; TotSec32
 	ei
 
 	; --- скопировать поля BPB в 32-битные переменные ---
@@ -63,16 +108,26 @@ PLUGIN:
 	ld	hl,sector_buf+32 : ld de,v_totsec   : ld bc,4 : ldir	; всего секторов на томе
 	ld	hl,sector_buf+44 : ld de,v_rootclus : ld bc,4 : ldir	; кластер корневого каталога
 	ld	a,(sector_buf+13) : ld (v_spc),a			; секторов на кластер (SPC)
+	ld	a,(sector_buf+16) : ld (v_numfats),a			; число таблиц FAT
 	ld	a,(sector_buf+21) : ld (v_media),a			; media-дескриптор BPB (F0 removable / F8 fixed — см. учебник §2.4)
 	ld	hl,v_resv : call zero32
 	ld	a,(sector_buf+14) : ld (v_resv+0),a			; зарезервированных секторов (до FAT)
 	ld	a,(sector_buf+15) : ld (v_resv+1),a
 
-	; --- активно ли зеркалирование FAT? (бит7 ExtFlags сброшен И число FAT >= 2) ---
-	;     если бит7 выставлен — активна лишь одна FAT, и копии расходятся легально.
-	xor	a : ld (mirror_on),a
-	ld	a,(sector_buf+40) : and #80 : jr nz,.nomirror	; бит7 выставлен -> зеркалирование выкл
-	ld	a,(sector_buf+16) : cp 2 : jr c,.nomirror		; <2 копий FAT -> нечего сверять
+	; --- ExtFlags: при bit7=1 младший ниббл задаёт единственную активную FAT. ---
+	; Игнорирование индекса раньше заставляло читать FAT0 и затем портить активную FAT1.
+	xor	a : ld (mirror_on),a : ld (v_activefat),a
+	ld	a,(sector_buf+40)
+	bit	7,a
+	jr	z,.mirror_possible
+	and	#0F
+	ld	b,a
+	ld	a,(v_numfats)
+	cp	b : jp c,.err_nofat : jp z,.err_nofat	; active index обязан быть < NumFATs
+	ld	a,b : ld (v_activefat),a
+	jr	.nomirror
+.mirror_possible
+	ld	a,(v_numfats) : cp 2 : jr c,.nomirror	; одна FAT: зеркалировать нечего
 	ld	a,1 : ld (mirror_on),a
 .nomirror
 
@@ -86,6 +141,9 @@ PLUGIN:
 	; --- dataSectors = totSec - firstData (число секторов области данных) ---
 	ld	hl,v_datasec : ld de,v_totsec    : call copy32
 	ld	hl,v_datasec : ld de,v_firstdata : call sub32
+	jp	c,.err_nofat					; служебные области не помещаются в TotSec32
+	ld	a,(v_datasec) : ld hl,v_datasec+1 : or (hl) : inc hl : or (hl) : inc hl : or (hl)
+	jp	z,.err_nofat
 
 	; --- clusterSize = secPerClus << 9 (размер кластера в байтах) ---
 	ld	hl,v_clussize : call zero32
@@ -117,47 +175,58 @@ PLUGIN:
 	ld	hl,v_clussize   : ld de,txt_unit  : ld b,11 : call fmt_dec32
 	ld	hl,v_allocunits : ld de,txt_units : ld b,11 : call fmt_dec32
 
-	; подготовка скана FAT
-	ld	hl,v_fatstart : ld de,part_lba     : call copy32	; начало FAT = начало раздела + reserved
-	ld	hl,v_fatstart : ld de,v_resv       : call add32
-	ld	hl,fat_base   : ld de,v_fatstart   : call copy32	; обход цепочек читает FAT0 по умолчанию
+	; подготовка скана активной FAT. При зеркалировании это FAT0; при ExtFlags.bit7
+	; может быть FAT1..FAT15. v_fat0start сохраняется отдельно для зеркального ремонта.
+	ld	hl,v_fat0start : ld de,part_lba     : call copy32
+	ld	hl,v_fat0start : ld de,v_resv       : call add32
+	ld	hl,v_fatstart  : ld de,v_fat0start  : call copy32
+	ld	a,(v_activefat) : ld b,a : or a : jr z,.active_ready
+.active_add
+	ld	hl,v_fatstart : ld de,v_fatsz : call add32
+	djnz	.active_add
+.active_ready
+	ld	hl,fat_base   : ld de,v_fatstart   : call copy32	; обход цепочек читает активную FAT
 	ld	hl,v_remain   : ld de,v_allocunits : call copy32	; число записей = totalClusters + 2
 	ld	hl,v_remain   : call inc32
 	ld	hl,v_remain   : call inc32
+	; Не читать за физический размер FAT из BPB: максимум FATSz32*128 записей.
+	; На реальном IDE чтение за границей FAT может зависнуть, эмулятор это маскирует.
+	ld	hl,v_tmp2 : ld de,v_fatsz : call copy32
+	ld	b,7
+.capsh	ld	hl,v_tmp2 : call shl32_1 : djnz .capsh
+	ld	hl,v_tmp : ld de,v_remain : call copy32
+	ld	hl,v_tmp : ld de,v_tmp2 : call sub32
+	jr	c,.capok
+	ld	hl,v_remain : ld de,v_tmp2 : call copy32
+.capok
 	ld	hl,v_free     : call zero32
 	ld	hl,v_badclus  : call zero32
 	ld	hl,v_fatmis   : call zero32
 	ld	hl,v_cursec   : ld de,v_fatstart   : call copy32
 	; всего FAT-секторов (для прогресса) = (totalClusters+2+127) >> 7
-	ld	hl,v_fattot : ld de,v_remain : call copy32
-	ld	hl,v_fattot : ld de,c127     : call add32	; +127 для округления вверх
+	ld	hl,v_dtotal : ld de,v_remain : call copy32
+	ld	hl,v_dtotal : ld de,c127     : call add32	; +127 для округления вверх
 	ld	b,7
-.ftsh	ld	hl,v_fattot : call shr32_1 : djnz .ftsh		; >>7 (делим на 128 записей в секторе)
-	ld	hl,v_fattot  : ld de,txt_scan_t2 : ld b,5 : call fmt_dec32
-	ld	hl,v_scanned : call zero32
-	ld	hl,v_scanned : ld de,txt_scan_n2 : ld b,5 : call fmt_dec32
+.ftsh	ld	hl,v_dtotal : call shr32_1 : djnz .ftsh		; >>7 (делим на 128 записей в секторе)
+	ld	hl,v_dscan : call zero32
+	call	prog_units
 
 	ld	ix,wc_win : call PRWOW		; нарисовать рамку окна один раз
-	call	draw_scanning			; "Checking disk ... sector N of T" во время скана
+	call	draw_scanning			; "Reading FAT..." и процентный прогресс во время скана
+	call	fat_progress			; начальные 0%
 
 	; === скан FAT: подсчёт свободных кластеров (запись == 0) ===
 .fat_sec
-	ld	a,(v_scanned) : and 63 : call z,fat_progress	; обновлять прогресс каждые 64 сектора
+	ld	a,(v_dscan) : and 15 : call z,fat_progress	; обновлять прогресс без TXTPR каждые 16 секторов
 	di
 	ld	hl,(v_cursec) : ld de,(v_cursec+2)
 	ld	ix,sector_buf
 	call	sd_read_sector			; прочитать очередной сектор FAT0
 	ei
-	ld	hl,v_scanned : call inc32
-	; --- сверка зеркала: прочитать соответствующий сектор FAT1 и сравнить с FAT0 ---
-	ld	hl,v_fat1sec : ld de,v_cursec : call copy32
-	ld	hl,v_fat1sec : ld de,v_fatsz  : call add32	; сектор FAT1 = сектор FAT0 + FATSz32
-	di
-	ld	hl,(v_fat1sec) : ld de,(v_fat1sec+2)
-	ld	ix,fat_buf
-	call	sd_read_sector
-	ei
-	call	cmp_fat_mirror		; v_fatmis++ если сектор FAT0 != сектора FAT1
+	ld	hl,v_dscan : call inc32
+	; Полную сверку FAT1 в первичном скане не делаем: на реальном IDE зависший
+	; сектор резервной FAT не должен блокировать проверку активной FAT0.
+.skip_fat1_cmp
 	ld	ix,sector_buf
 	ld	b,128				; 128 записей FAT по 4 байта в секторе
 .fat_ent
@@ -180,6 +249,7 @@ PLUGIN:
 	ld	hl,v_cursec : call inc32
 	jp	.fat_sec
 .fat_done
+	call	fat_progress			; показать финальные 100%
 	; bytesAvailableKB = (freeClusters << log2spc) >> 1  (КБ: free*secPerClus*512/1024; без переполнения)
 	ld	hl,v_bytesavail : ld de,v_free : call copy32
 	ld	a,(v_log2spc) : or a : jr z,.balr		; log2spc==0 (кластер=1 сектор) -> только >>1
@@ -309,11 +379,12 @@ PLUGIN:
 	jp	.wait
 .exit
 	ld	ix,wc_win : call RRESB			; стереть окно (восстановить фон)
+	call	wc_restore_panel			; вернуть IX панели и штатное окно 0 перед RET в WC
 	xor	a
 	ret
 
 .err_read
-	ld	hl,txt_e_read				; ошибка чтения SD
+	ld	hl,txt_e_read				; ошибка чтения устройства
 	jr	.err_show
 .err_nofat
 	ld	hl,txt_e_nofat				; не FAT32 / BPB не найден
@@ -323,9 +394,10 @@ PLUGIN:
 	ld	ix,wc_err
 	call	PRWOW
 .ewait	ei : halt
-	call	ESC
-	jr	z,.ewait				; ждать ESC
+	call	ANYK
+	jr	z,.ewait				; ждать любую клавишу
 	ld	ix,wc_err : call RRESB
+	call	wc_restore_panel			; не отдавать WC IX окна ошибки вместо IX панели
 	xor	a
 	ret
 
@@ -342,7 +414,7 @@ draw_report:
 	ret
 
 ;---------------------------------------------------------------
-; draw_scanning — экран ожидания "Checking disk ... sector N of T"
+; draw_scanning — экран ожидания "Reading FAT..." с процентным прогрессом
 ;---------------------------------------------------------------
 draw_scanning:
 	push	bc : push de : push hl
@@ -354,13 +426,18 @@ draw_scanning:
 	ret
 
 ;---------------------------------------------------------------
-; fat_progress — обновить счётчик просканированных секторов и перерисовать
+; fat_progress — собрать процент и полосу, затем обновить строку без вызова TXTPR
 ;---------------------------------------------------------------
 fat_progress:
-	push	bc : push de : push hl
-	ld	hl,v_scanned : ld de,txt_scan_n2 : ld b,5 : call fmt_dec32
-	call	draw_scanning
-	pop	hl : pop de : pop bc
+	push	af : push bc : push de : push hl
+	ld	hl,txt_scanbar : ld (hl),' ' : ld de,txt_scanbar+1 : ld bc,40 : ldir
+	ld	de,txt_scanbar+5			; центрировать блок "NNN% <25 ячеек>" в 41 знаке
+	call	prog_pctbar
+	ld	hl,txt_scanbar
+	ld	de,SCAN_BAR_ADDR
+	ld	bc,41
+	ldir					; прямой вывод строки, WC API в FAT-цикле не трогаем
+	pop	hl : pop de : pop bc : pop af
 	ret
 
 ;---------------------------------------------------------------
@@ -393,20 +470,27 @@ dir_walk:
 	ld	hl,v_dircnt    : call zero32
 	ld	hl,v_dirclus   : call zero32
 	ld	hl,v_expused   : call zero32
-	xor	a : ld (q_head),a : ld (q_tail),a	; очистить очередь BFS
+	ld	hl,0 : ld (q_head),hl : ld (q_tail),hl	; очистить 16-битную очередь BFS
 	ld	hl,v_rootclus : ld de,v_tmp : ld bc,4 : ldir
 	call	enqueue					; поставить в очередь корневой каталог
 .bfs
-	ld	a,(q_head) : ld hl,q_tail : cp (hl) : ret z	; очередь пуста -> конец обхода
+	ld	hl,(q_head) : ld de,(q_tail) : or a : sbc hl,de : ret z	; очередь пуста -> конец обхода
 	call	dequeue
 	xor	a					; сброс состояния детекта осиротевших LFN на каждый каталог
 	ld	(orph_pend),a : ld (orph_cur),a
 	ld	(prev_lba),a : ld (prev_lba+1),a : ld (prev_lba+2),a : ld (prev_lba+3),a
 	ld	hl,v_curclus : ld de,v_curdir : call copy32
+	call	curclus_valid
+	jr	c,.bfs				; битый первый кластер каталога -> не превращать в LBA
+	ld	hl,v_chainlen : call zero32
 .chain
 	ld	hl,v_dirclus : call inc32
 	ld	a,(v_dirclus+2) : or a : ret nz		; >64K кластеров каталогов -> стоп (защита)
 	ld	a,(v_dirclus+3) : or a : ret nz
+	ld	hl,v_chainlen : call inc32
+	ld	hl,v_tmp2 : ld de,v_allocunits : call copy32
+	ld	hl,v_tmp2 : ld de,v_chainlen : call sub32
+	ld	a,(v_tmp2+3) : cp #10 : ret nc		; петля в цепочке каталога -> стоп
 	ld	a,(walk_mode) : or a : jr z,.nm
 	ld	a,(walk_mode) : cp 3 : jr z,.dcnt	; режим 3: без bitmap, только счёт прогресса
 	cp	5 : jr nc,.dcnt				; режимы 5/6 (orphan LFN): без bitmap, только прогресс
@@ -694,30 +778,53 @@ fix_prev_lfn:
 ; enqueue — добавить (v_tmp, 4 байта) в очередь BFS (ёмкость MAXDIRS)
 ; dequeue — извлечь queue[head] в v_curdir
 ;---------------------------------------------------------------
-; Кольцевой буфер (число слотов — степень двойки, индекс маскируется MAXDIRS-1).
-; Ёмкость MAXDIRS-1 одновременных каталогов. При переполнении ставим q_overflow и
+; Кольцевой буфер с 16-битными индексами. Ёмкость MAXDIRS-1 одновременных
+; каталогов. При переполнении ставим q_overflow и
 ; теряем элемент — тогда repair_lost ОТКАЗЫВАЕТСЯ что-либо освобождать (неполная
-; карта достижимости иначе удалила бы живые файлы). НИКОГДА не делать его линейным.
+; карта достижимости иначе удалила бы живые файлы). В отличие от прежней байтовой
+; очереди на 256 слотов, 1024 слота выдерживают 1023 ожидающих каталога.
 	IFNDEF MAXDIRS
-MAXDIRS	equ	256			; харнесс переопределяет -DMAXDIRS=N для теста переполнения
+MAXDIRS	equ	1024
 	ENDIF
+	ASSERT MAXDIRS > 1, "MAXDIRS must contain at least two ring slots"
+	ASSERT MAXDIRS <= 1024, "W2-resident BFS queue exceeds the reserved plugin space"
 enqueue:
-	ld	a,(q_tail) : inc a : and MAXDIRS-1	; следующий хвост (с заворотом)
-	ld	hl,q_head : cp (hl) : jr z,.qfull	; следующий == голова -> кольцо заполнено
-	ld	a,(q_tail)
-	ld	l,a : ld h,0 : add hl,hl : add hl,hl	; *4 (запись 4 байта)
+	call	tmpclus_valid
+	ret	c					; битый каталог в очередь не кладём
+	ld	hl,(q_tail) : call queue_next		; HL = следующий хвост с заворотом
+	push	hl
+	ld	de,(q_head) : or a : sbc hl,de
+	pop	hl
+	jr	z,.qfull				; следующий == голова -> кольцо заполнено
+	push	hl					; сохранить следующий хвост
+	ld	hl,(q_tail)
+	add	hl,hl : add hl,hl			; *4 (запись 4 байта)
 	ld	de,queue_buf : add hl,de : ex de,hl	; DE = приёмник
 	ld	hl,v_tmp : ld bc,4 : ldir
-	ld	a,(q_tail) : inc a : and MAXDIRS-1 : ld (q_tail),a
+	pop	hl : ld (q_tail),hl
 	ret
 .qfull	ld	a,1 : ld (q_overflow),a			; дерево шире кольца -> ремонт небезопасен
 	ret
 dequeue:
-	ld	a,(q_head)
-	ld	l,a : ld h,0 : add hl,hl : add hl,hl
+	ld	hl,(q_head)
+	add	hl,hl : add hl,hl
 	ld	de,queue_buf : add hl,de			; HL = источник
 	ld	de,v_curdir : ld bc,4 : ldir
-	ld	a,(q_head) : inc a : and MAXDIRS-1 : ld (q_head),a
+	ld	hl,(q_head) : call queue_next : ld (q_head),hl
+	ret
+
+;--- queue_next: HL = (HL + 1) mod MAXDIRS. Сохраняет DE.
+queue_next:
+	inc	hl
+	push	de
+	ld	de,MAXDIRS
+	or	a : sbc hl,de
+	jr	z,.wrap
+	add	hl,de					; восстановить значение < MAXDIRS
+	pop	de
+	ret
+.wrap	ld	hl,0
+	pop	de
 	ret
 
 ;---------------------------------------------------------------
@@ -725,6 +832,8 @@ dequeue:
 ;   Вых: CF=1 если EOC/невалидно (стоп цепочки), CF=0 если есть следующий кластер
 ;---------------------------------------------------------------
 read_fat_next:
+	call	curclus_valid
+	ret	c
 	ld	hl,v_tmp : ld de,v_curclus : call copy32	; tmp = curclus >> 7  (индекс FAT-сектора)
 	ld	b,7
 .rf1	ld	hl,v_tmp : call shr32_1 : djnz .rf1
@@ -752,7 +861,41 @@ read_fat_next:
 	ld	a,(v_curclus+3) : or a : jr nz,.ok
 	ld	a,(v_curclus+0) : cp 2 : jr nc,.ok
 	scf : ret					; кластер < 2 (невалидно)
-.ok	or	a					; CF=0 (есть следующий кластер)
+.ok	call	curclus_valid
+	ret	c					; кластер за пределами тома -> стоп цепочки
+	or	a					; CF=0 (есть следующий кластер)
+	ret
+
+;--- curclus_valid: CF=1 если v_curclus вне допустимого диапазона 2..totalClusters+1.
+curclus_valid:
+	ld	a,(v_curclus+1) : or a : jr nz,.max
+	ld	a,(v_curclus+2) : or a : jr nz,.max
+	ld	a,(v_curclus+3) : or a : jr nz,.max
+	ld	a,(v_curclus+0) : cp 2 : jr c,.bad
+.max	ld	hl,v_tmp2 : ld de,v_allocunits : call copy32
+	ld	hl,v_tmp2 : call inc32		; последний валидный кластер = totalClusters + 1
+	ld	hl,v_tmp2 : ld de,v_curclus : call sub32
+	ld	a,(v_tmp2+3) : cp #10 : jr nc,.bad
+	or	a					; CF=0
+	ret
+.bad	scf
+	ret
+
+;--- tmpclus_valid: CF=1 если v_tmp вне допустимого диапазона 2..totalClusters+1.
+;    Используется перед enqueue, чтобы мусор из каталожной записи не попал в BFS
+;    и не стал потом дисковым LBA.
+tmpclus_valid:
+	ld	a,(v_tmp+1) : or a : jr nz,.max
+	ld	a,(v_tmp+2) : or a : jr nz,.max
+	ld	a,(v_tmp+3) : or a : jr nz,.max
+	ld	a,(v_tmp+0) : cp 2 : jr c,.bad
+.max	ld	hl,v_tmp2 : ld de,v_allocunits : call copy32
+	ld	hl,v_tmp2 : call inc32		; последний валидный кластер = totalClusters + 1
+	ld	hl,v_tmp2 : ld de,v_tmp : call sub32
+	ld	a,(v_tmp2+3) : cp #10 : jr nc,.bad
+	or	a					; CF=0
+	ret
+.bad	scf
 	ret
 
 ;---------------------------------------------------------------
@@ -994,15 +1137,32 @@ repair_lost:
 ;   fw_count=1 (deep check): только подсчёт в v_lostbm, БЕЗ изменения FAT.
 ;---------------------------------------------------------------
 free_window:
-	; первый FAT-сектор = fatstart + (winlo>>7); его первый кластер = (winlo>>7)<<7
+	; Относительный первый FAT-сектор = winlo>>7; его первый кластер = sector<<7.
+	; Последнее bitmap-окно почти всегда короче полного WINDOW_CLUSTERS: ограничиваем
+	; проход остатком FATSz32, чтобы не читать data area после физического конца FAT.
 	ld	hl,v_fwsec : ld de,v_winlo : call copy32
 	ld	b,7
 .s1	ld	hl,v_fwsec : call shr32_1 : djnz .s1
 	ld	hl,v_fwclus : ld de,v_fwsec : call copy32
 	ld	b,7
 .s2	ld	hl,v_fwclus : call shl32_1 : djnz .s2
+	ld	hl,v_tmp : ld de,v_fatsz : call copy32
+	ld	hl,v_tmp : ld de,v_fwsec : call sub32		; осталось FAT-секторов от начала окна
+	ret	c						; окно начинается после конца FAT
+	ld	a,(v_tmp+2) : or a : jr nz,.full_window		; остаток > 65535, окно точно полное
+	ld	hl,(v_tmp)
+	ld	de,WINDOW_CLUSTERS / 128
+	or	a : sbc hl,de
+	jr	nc,.full_window
+	ld	hl,(v_tmp)					; короткое последнее окно
+	ld	a,h : or l : ret z
+	ld	(fw_seccnt),hl
+	jr	.have_count
+.full_window
+	ld	hl,WINDOW_CLUSTERS / 128
+	ld	(fw_seccnt),hl
+.have_count
 	ld	hl,v_fwsec : ld de,v_fatstart : call add32
-	ld	hl,WINDOW_CLUSTERS / 128 : ld (fw_seccnt),hl	; FAT-секторов в этом окне
 .floop
 	ld	hl,v_dscan : call inc32				; продвинуть прогресс (счёт FAT-секторов)
 	ld	a,(v_dscan) : and 15 : call z,prog_redraw	; редрав каждые 16 FAT-секторов
@@ -1053,15 +1213,19 @@ free_window:
 	push	bc : ld hl,v_fwc : call inc32 : pop bc
 	ld	de,4 : add ix,de
 	dec	b : jp nz,.fent
-	; записать обратно FAT0 + FAT1, если сектор менялся
+	; Записать активную FAT. Вторую копию трогаем только при включённом зеркалировании:
+	; при NumFATs=1 адрес +FATSz уже относится к data area, а при ExtFlags.bit7=1
+	; неактивные таблицы по спецификации могут легально отличаться.
 	ld	a,(fw_dirty) : or a : jr z,.nowr
 	di
 	ld	hl,(v_fwsec) : ld de,(v_fwsec+2)
-	ld	ix,sector_buf : call sd_write_sector			; FAT0
+	ld	ix,sector_buf : call sd_write_sector			; активная FAT
+	ld	a,(mirror_on) : or a : jr z,.write_done
 	ld	hl,v_fw1 : ld de,v_fwsec : call copy32
 	ld	hl,v_fw1 : ld de,v_fatsz : call add32
 	ld	hl,(v_fw1) : ld de,(v_fw1+2)
-	ld	ix,sector_buf : call sd_write_sector			; FAT1
+	ld	ix,sector_buf : call sd_write_sector			; зеркальная FAT1
+.write_done
 	ei
 .nowr
 	ld	hl,v_fwsec  : call inc32
@@ -1115,6 +1279,7 @@ prog_redraw:
 	ld	hl,txt_deepln : ld (hl),' ' : ld de,txt_deepln+1 : ld bc,40 : ldir
 	ld	hl,(prog_lbl) : ld de,txt_deepln    : ld bc,11 : ldir	; 11-символьная метка
 	ld	a,(prog_hasm) : or a : jr z,.justk
+	ld	de,txt_deepln+11
 	call	prog_pctbar				; "<проц>% <бар>" начиная с +11
 	jr	.draw
 .justk	ld	hl,v_dscan    : ld de,txt_deepln+11 : ld b,7  : call fmt_dec32	; запасной путь: сырой счётчик
@@ -1132,24 +1297,21 @@ prog_redraw:
 	ret
 
 ;---------------------------------------------------------------
-; prog_pctbar - вывести "<проц>% <бар>" в txt_deepln+11:
-;   +11..13 процент (ширина 3), +14 '%', +15 пробел, +16..+40 бар (BARW ячеек).
-;   percent = dscan / pctunit (<=100);  fill = dscan / barunit (<=BARW).
+; prog_pctbar - вывести "<проц>% <бар>" по адресу DE:
+;   +0..2 процент (ширина 3), +3 '%', +4 пробел, +5..+29 бар (BARW ячеек).
+;   Процент и заполнение считаются точным отношением dscan/dtotal. Умножения
+;   32-битного счётчика на 100 нет, поэтому большие тома не дают переполнение.
 ;---------------------------------------------------------------
-BARW		equ	25			; ширина бара: заполняет txt_deepln (41) после 11-символьной метки и "NNN% "
+BARW		equ	25			; ширина полосы в знакоместах
 prog_pctbar:
-	ld	hl,num    : ld de,v_dscan   : call copy32
-	ld	hl,den32  : ld de,v_pctunit : call copy32
-	call	div32					; num = процент
-	ld	a,100 : call clamp_num			; ограничить сверху 100
-	ld	hl,num : ld de,txt_deepln+11 : ld b,3 : call fmt_dec32
-	ld	a,'%' : ld (txt_deepln+14),a
-	ld	hl,num    : ld de,v_dscan   : call copy32
-	ld	hl,den32  : ld de,v_barunit : call copy32
-	call	div32					; num = заполнение бара
-	ld	a,BARW : call clamp_num
-	ld	a,(num) : ld c,a			; C = число заполненных ячеек
-	ld	hl,txt_deepln+16 : ld b,BARW		; бар сразу после "NNN% " (без скобок)
+	ld	(prog_dst),de
+	ld	a,100 : call prog_ratio			; A = floor(dscan * 100 / dtotal)
+	ld	(num),a : xor a : ld (num+1),a : ld (num+2),a : ld (num+3),a
+	ld	hl,num : ld de,(prog_dst) : ld b,3 : call fmt_dec32
+	ld	hl,(prog_dst) : inc hl : inc hl : inc hl : ld (hl),'%'
+	ld	a,BARW : call prog_ratio			; A = floor(dscan * BARW / dtotal)
+	ld	c,a					; C = число заполненных ячеек
+	ld	hl,(prog_dst) : ld de,5 : add hl,de : ld b,BARW	; бар сразу после "NNN% " (без скобок)
 	; псевдографика скролл-бара WC: #DB = сплошной блок (заполнено), #B1 = затенённый трек (пусто)
 .cell	ld	a,c : or a : jr z,.empty
 	dec	c : ld (hl),#DB : jr .next
@@ -1157,29 +1319,31 @@ prog_pctbar:
 .next	inc	hl : djnz .cell
 	ret
 
-;--- clamp_num: num = min(num, A)  (A = максимум, < 256)
-clamp_num:
-	ld	d,a					; D = максимум
-	ld	a,(num+1) : ld hl,num+2 : or (hl) : inc hl : or (hl)
-	jr	nz,.clip				; старшие байты ненулевые -> >255 >= max
-	ld	a,(num) : cp d : jr c,.ok : jr z,.ok	; num <= max
-.clip	ld	hl,num : ld (hl),d : inc hl : xor a : ld (hl),a : inc hl : ld (hl),a : inc hl : ld (hl),a
-.ok	ret
-
-;--- prog_units: из v_dtotal вычислить v_pctunit = max(1,dtotal/100) и
-;    v_barunit = max(1,dtotal/BARW).  Вызывается один раз, когда v_dtotal финализирован.
-prog_units:
-	ld	hl,num   : ld de,v_dtotal : call copy32
-	ld	hl,den32 : call zero32 : ld a,100  : ld (den32),a
-	call	div32
-	ld	hl,v_pctunit : ld de,num : call copy32
-	ld	hl,v_pctunit : call ensure_nonzero
-	ld	hl,num   : ld de,v_dtotal : call copy32
-	ld	hl,den32 : call zero32 : ld a,BARW : ld (den32),a
-	call	div32
-	ld	hl,v_barunit : ld de,num : call copy32
-	ld	hl,v_barunit : call ensure_nonzero
+;--- prog_ratio: A = floor(v_dscan * A / v_dtotal), где входной A = 1..255.
+;    Вместо потенциально переполняющего умножения суммирует дробную часть A раз:
+;    остаток всегда меньше знаменателя. Возвращаемое значение не больше входного A.
+prog_ratio:
+	push	af
+	ld	hl,rem32 : call zero32
+	ld	hl,den32 : ld de,v_dtotal : call copy32
+	pop	af
+	ld	b,a
+	ld	c,0
+.step	ld	hl,rem32 : ld de,v_dscan : call add32
+	jr	c,.whole				; 32-битный перенос также означает rem >= total
+	call	cmp32_rd				; CF=1, если накопленный остаток ещё меньше total
+	jr	c,.next
+.whole	ld	hl,rem32 : ld de,den32 : call sub32
+	inc	c
+.next	djnz	.step
+	ld	a,c
 	ret
+
+;--- prog_units: защитить общий знаменатель прогресса от нуля.
+;    Вызывается один раз после окончательного вычисления v_dtotal.
+prog_units:
+	ld	hl,v_dtotal
+	jp	ensure_nonzero
 
 ;--- ensure_nonzero: (HL) = max(1, (HL))  [4 байта LE] (защита от деления на 0)
 ensure_nonzero:
@@ -1240,6 +1404,49 @@ media_ok:
 .bad	xor	a : ret
 
 ;---------------------------------------------------------------
+; init_titles - подставить номер проверяемого устройства активной панели в
+;   заголовки окон. WC хранит номер устройства панели в IX+29 и показывает его
+;   пользователю как "0:\", "1:\" и т.д.; используем тот же короткий формат.
+;---------------------------------------------------------------
+init_titles:
+	ld	a,(ix+PANEL_DEV)
+	cp	10
+	jr	c,.digit
+	ld	a,'?'
+	jr	.store
+.digit	add	a,'0'
+.store	ld	(txt_hdr_dev),a
+	ld	(txt_ehdr_dev),a
+	ld	a,WC_PNLPG
+	add	a,(ix+PANEL_DRVPG)
+	ld	de,txt_hdr_pg
+	call	store_hex8
+	ld	a,WC_PNLPG
+	add	a,(ix+PANEL_DRVPG)
+	ld	de,txt_ehdr_pg
+	call	store_hex8
+	ret
+
+;--- store_hex8: A -> две hex-цифры по адресу DE. Портит A, DE.
+store_hex8:
+	push	af
+	rrca : rrca : rrca : rrca
+	and	#0F
+	call	.hexn
+	ld	(de),a
+	inc	de
+	pop	af
+	and	#0F
+	call	.hexn
+	ld	(de),a
+	ret
+.hexn	add	a,'0'
+	cp	'9'+1
+	jr	c,.ok
+	add	a,7
+.ok	ret
+
+;---------------------------------------------------------------
 ; check_fat_headers - прочитать сектора FAT0[0] и FAT1[0], проверить каждый
 ;   заголовок (media_ok) -> first_ok / second_ok, и собрать строку отчёта txt_fathdr.
 ;   Ловит повреждённый заголовок даже когда обе копии идентичны (mismatches=0) —
@@ -1250,6 +1457,13 @@ check_fat_headers:
 	ld	hl,(v_fatstart) : ld de,(v_fatstart+2) : ld ix,sector_buf : call sd_read_sector
 	ei
 	ld	ix,sector_buf : call media_ok : ld (first_ok),a
+	ld	a,(mirror_on) : or a : jr nz,.read_second
+	ld	a,1 : ld (second_ok),a
+	ld	hl,txt_fathdr : ld (hl),' ' : ld de,txt_fathdr+1 : ld bc,40 : ldir	; очистить
+	ld	a,(first_ok) : or a : ret nz
+	ld	hl,s_hdr_f0solo : ld de,txt_fathdr : ld bc,s_hdr_f0solo_e-s_hdr_f0solo : ldir
+	ret
+.read_second
 	ld	hl,v_fat1sec : ld de,v_fatstart : call copy32
 	ld	hl,v_fat1sec : ld de,v_fatsz : call add32
 	di
@@ -1278,6 +1492,8 @@ s_hdr_f1	db	"FAT1 header BAD (will restore from FAT0)"
 s_hdr_f1_e
 s_hdr_both	db	"BOTH FAT headers BAD (rebuild from BPB)"
 s_hdr_both_e
+s_hdr_f0solo	db	"FAT header BAD (no mirrored FAT active)"
+s_hdr_f0solo_e
 
 ;---------------------------------------------------------------
 ; fat_sectors_equal - вых: Z если sector_buf == fat_buf на протяжении 512 байт
@@ -1304,14 +1520,15 @@ fat_sectors_equal:
 ;   Применяется, когда ОБА заголовка битые (копировать неоткуда). Читает сектор 0
 ;   FAT0, чтобы сохранить записи данных (кластеры 2..127) в этом секторе.
 ;---------------------------------------------------------------
-; set_fat_eoc - записать FAT[v_truncclus] = EOC (0x0FFFFFFF) в FAT0 и FAT1 через
+; set_fat_eoc - записать FAT[v_truncclus] = EOC (0x0FFFFFFF) в активную FAT и,
+;   только при включённом зеркалировании, в FAT1 через
 ;   read-modify-write FAT-сектора в fat_buf; инвалидирует кэш цепочки.
 ;   Используется ремонтом cross-link для обрезания цепочки. Регистры не сохраняет.
 set_fat_eoc:
 	ld	hl,v_tmp : ld de,v_truncclus : call copy32
 	ld	b,7
 .sh	ld	hl,v_tmp : call shr32_1 : djnz .sh		; v_tmp = truncclus >> 7 (индекс FAT-сектора)
-	ld	hl,v_tmp : ld de,v_fatstart : call add32		; сектор FAT0
+	ld	hl,v_tmp : ld de,v_fatstart : call add32		; сектор активной FAT
 	di
 	ld	hl,(v_tmp) : ld de,(v_tmp+2) : ld ix,fat_buf : call sd_read_sector
 	ei
@@ -1319,12 +1536,14 @@ set_fat_eoc:
 	ld	de,fat_buf : add hl,de				; -> запись в fat_buf
 	ld	(hl),#FF : inc hl : ld (hl),#FF : inc hl : ld (hl),#FF : inc hl : ld (hl),#0F	; EOC
 	di
-	ld	hl,(v_tmp) : ld de,(v_tmp+2) : ld ix,fat_buf : call sd_write_sector	; FAT0
+	ld	hl,(v_tmp) : ld de,(v_tmp+2) : ld ix,fat_buf : call sd_write_sector	; активная FAT
 	ei
+	ld	a,(mirror_on) : or a : jr z,.cache_reset
 	ld	hl,v_tmp : ld de,v_fatsz : call add32
 	di
 	ld	hl,(v_tmp) : ld de,(v_tmp+2) : ld ix,fat_buf : call sd_write_sector	; FAT1
 	ei
+.cache_reset
 	ld	hl,v_fatcache : ld (hl),#FF : inc hl : ld (hl),#FF : inc hl : ld (hl),#FF : inc hl : ld (hl),#FF
 	ret
 
@@ -1425,14 +1644,15 @@ s_p_esc		db	"ESC=exit"				; подсказка: выход
 s_p_esc_e
 
 ;---------------------------------------------------------------
-	INCLUDE "sd_zc.a80"		; драйвер SD (Z-Controller)
-	INCLUDE "fmt.a80"		; 32-битная арифметика + форматирование чисел
-	INCLUDE "bitmap.a80"		; оконный bitmap достижимости + обход FAT-цепочек
+	INCLUDE "sd_zc.asm"		; raw SPI-доступ SD/ZC оставлен для совместимости старых символов
+	INCLUDE "wc_dev.asm"		; доступ к диску через WC-драйвер активной панели
+	INCLUDE "fmt.asm"		; 32-битная арифметика + форматирование чисел
+	INCLUDE "bitmap.asm"		; оконный bitmap достижимости + обход FAT-цепочек
 
 ;---------------------------------------------------------------
 ; Данные (переменные плагина; все v_* — 32-битные LE, если не указано иное)
 ;---------------------------------------------------------------
-part_lba	ds	4		; LBA начала раздела FAT32 (из MBR; 0 для superfloppy)
+part_lba	ds	4		; LBA раздела активной панели WC; MBR fallback / 0 для superfloppy
 v_fatsz		ds	4		; размер одной копии FAT в секторах (FATSz32)
 v_totsec	ds	4		; всего секторов на томе
 v_resv		ds	4		; зарезервированных секторов (до FAT)
@@ -1441,18 +1661,19 @@ v_datasec	ds	4		; число секторов области данных
 v_clussize	ds	4		; размер кластера в байтах
 v_totspace	ds	4		; всего байт данных на диске
 v_allocunits	ds	4		; всего кластеров (единиц размещения)
-v_fatstart	ds	4		; абсолютный сектор начала FAT0
+v_fat0start	ds	4		; абсолютный сектор начала FAT0 (для зеркального ремонта)
+v_fatstart	ds	4		; абсолютный сектор начала активной FAT
 v_remain	ds	4		; осталось записей FAT просканировать
 v_free		ds	4		; свободных кластеров
 v_cursec	ds	4		; текущий сектор скана FAT
 v_bytesavail	ds	4		; свободно байт на диске
-v_fattot	ds	4		; всего FAT-секторов (для прогресса скана)
-v_scanned	ds	4		; просканировано FAT-секторов
 v_log2spc	db	0		; log2(секторов на кластер)
 c127		db	127,0,0,0	; константа 127 (для округления вверх /128)
 c2		db	2,0,0,0		; константа 2 (кластеры нумеруются с 2)
 v_rootclus	ds	4		; кластер корневого каталога
 v_spc		db	0		; секторов на кластер (SPC)
+v_numfats	db	0		; число таблиц FAT из BPB
+v_activefat	db	0		; индекс активной FAT из ExtFlags (0 при зеркалировании)
 v_filecnt	ds	4		; счётчик файлов
 v_filebytes	ds	4		; суммарный размер файлов в КБ (целая часть; копится из size>>10)
 v_filerem	ds	4		; сумма остатков байт (size & 0x3FF); при выводе добавляется как >>10 КБ
@@ -1475,7 +1696,7 @@ v_fat1sec	ds	4		; абсолютный сектор соответствующе
 ; --- ремонт (освобождение lost + зеркало FAT) ---
 walk_mode	db	0		; режим dir_walk: 0 счёт / 1 пометка / 2 детект / 3 bad-size / 4 cross-link
 mirror_on	db	0			; 1 если зеркалирование FAT активно (ExtFlags бит7 сброшен, numFATs>=2)
-fat_base	ds	4			; абс. сектор FAT, которую читает обход цепочки (FAT0)
+fat_base	ds	4			; абс. сектор активной FAT, которую читает обход цепочки
 ; --- ремонт зеркала FAT (алгоритм dosfstools fsck.fat read_fat()) ---
 v_fm1		ds	4			; первый сектор FAT1 (проверка media-байта)
 v_fmcnt		ds	4			; осталось FAT-секторов скопировать
@@ -1512,11 +1733,10 @@ fix_prev_cnt	db	0			; запрос dir_walk: занулить N хвостовы
 v_dscan		ds	4			; прогресс: просканировано кластеров/секторов
 v_reach		ds	4			; достижимых кластеров = allocated - lost
 v_dtotal	ds	4			; знаменатель прогресса = достижимые * число окон
-v_pctunit	ds	4			; dtotal/100  -> процент  = dscan / v_pctunit
-v_barunit	ds	4			; dtotal/BARW -> заполнение бара = dscan / v_barunit
 prog_lbl	dw	0			; -> 11-символьная метка прогресса (s_checking/s_repairing/s_syncfat/...)
 prog_hasm	db	0			; 1 = показывать процент + бар, 0 = только сырой счётчик
 prog_swap	db	0			; 1 = страница bitmap в #C000 (обход) -> prog_redraw свопает экран; 0 = экран уже замаплен
+prog_dst	dw	0			; адрес начала блока "NNN% <бар>" для общего примитива
 v_winlo		ds	4			; нижняя граница текущего окна кластеров
 v_rel		ds	4			; смещение кластера внутри окна (bm_addr)
 v_bmc		ds	4			; кластер для bm_set/bm_test/bm_addr
@@ -1534,12 +1754,14 @@ v_lostbm	ds	4			; lost по bitmap-методу (накапливается сч
 c128		db	128,0,0,0		; константа 128 (записей FAT в секторе)
 c_window	db	WINDOW_CLUSTERS & 255, (WINDOW_CLUSTERS >> 8) & 255, (WINDOW_CLUSTERS >> 16) & 255, (WINDOW_CLUSTERS >> 24) & 255	; размер окна в кластерах (32-бит)
 c_freesec	db	(WINDOW_CLUSTERS/128) & 255, ((WINDOW_CLUSTERS/128) >> 8) & 255, 0, 0	; FAT-секторов скана на окно
+	ALIGN	512
 fat_buf		ds	512			; буфер сектора FAT (кэш цепочки / зеркало)
 cl_seccnt	db	0			; секторов в кластере осталось обработать (dir_walk)
-q_head		db	0			; голова кольцевой очереди BFS
-q_tail		db	0			; хвост кольцевой очереди BFS
+q_head		dw	0			; 16-битная голова кольцевой очереди BFS
+q_tail		dw	0			; 16-битный хвост кольцевой очереди BFS
 q_overflow	db	0			; ставится при переполнении очереди -> ремонт НЕ должен освобождать
 queue_buf	ds	MAXDIRS*4		; кольцевой буфер очереди BFS
+	ALIGN	512
 sector_buf	ds	512			; основной буфер сектора (BPB / каталог / FAT)
 
 ;---------------------------------------------------------------
@@ -1548,7 +1770,7 @@ sector_buf	ds	512			; основной буфер сектора (BPB / ката
 wc_win
 	db	#81			; бит7=тень + стиль рамки 1 (младший ниббл 0..2; #84=стиль4 ломал рамку)
 	db	0
-	db	16,4			; x_pos, y_pos (опущено на 2 текстовые строки)
+	db	WCWIN_X,WCWIN_Y		; x_pos, y_pos (опущено на 2 текстовые строки)
 	db	46,23			; x_size, y_size
 	db	_blue << 4 | _bright_white
 	db	0
@@ -1558,16 +1780,19 @@ wc_win
 	dw	txt_hdr
 	dw	0
 	dw	0			; wnd_txt пуст -> содержимое через TXTPR
-txt_hdr	db	#0E, 9, " ChkDsk FAT32 ", 0
+txt_hdr	db	#0E, 9, " ChkDsk FAT32 "
+txt_hdr_dev db	"?", ":", #5C, " ", 0	; пробел после метки устройства не даёт рамке визуально обрезать заголовок
+; Скрытые диагностические поля оставлены для тестов, но после нуля в заголовок не попадают.
+txt_hdr_pg db	"??", " w"		; panel page + фактическая scratch-page
+txt_hdr_work db	"??", " "
+txt_hdr_sig db	"? H4", 0		; N/Z/G/S = scratch family; H4 = build marker
 
 ; Показывается ПОКА сканируется FAT (чтобы ещё не вычисленные поля отчёта не
 ; мелькали пустыми). Заменяется на txt_wnd по завершении.
 txt_scanning db	#0E, "Checking disk", #0D, #0D, #0D
-	db	#0E, "Reading allocation table", #0D, #0D, #0D
-	db	#0E, "sector "
-txt_scan_n2 db	"     "
-	db	" of "
-txt_scan_t2 db	"     "
+	db	#0E, "Reading FAT...", #0D, #0D, #0D
+	db	#0E
+txt_scanbar ds	41, ' '
 	db	#0D, #0D, #0D, #0D
 	db	#0E, "please wait . . .", 0
 
@@ -1634,6 +1859,11 @@ wc_err					; окно ошибки (красное)
 	dw	txt_ehdr
 	dw	0
 	dw	0			; wnd_txt патчится в рантайме (+16) под нужный текст ошибки
-txt_ehdr db	#0E, 9, " ChkDsk - error ", 0
-txt_e_read  db	#0D, #0E, "SD read error", 0
+txt_ehdr db	#0E, 9, " ChkDsk error "
+txt_ehdr_dev db "?", ":", #5C, " ", 0	; тот же аккуратный отступ в заголовке ошибки
+; Скрытые диагностические поля сохранены для автоматических проверок.
+txt_ehdr_pg db "??", " w"
+txt_ehdr_work db "??", " "
+txt_ehdr_sig db "? H4", 0
+txt_e_read  db	#0D, #0E, "Disk read error", 0
 txt_e_nofat db	#0D, #0E, "Not a FAT32 volume", 0
