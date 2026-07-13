@@ -34,7 +34,7 @@ def load_fat_region(data: bytes):
 
 def main():
     sym = S.parse_sym(HERE.parent / "src" / "dbg.sym")
-    wmf = HERE.parent / "src" / "CHKDSK.WMF"
+    wmf = HERE.parent / "CHKDSK.WMF"
     src_img = Path(__import__("os").environ.get("CHKDSK_IMG", str(HERE / "test.img")))
     copy = HERE / "test_orphan.img"
     ok = True

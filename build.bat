@@ -1,6 +1,6 @@
 @echo off
 rem Build ChkDsk FAT32 plugin and inject into a Wild Commander wc.img.
-rem Usage: build.bat [path\to\wc.img]   (default: Desktop\unreal_x64\wc.img)
+rem Usage: build.bat [path\to\wc.img]   (default: Desktop\Unreal\wc.img)
 setlocal
 cd /d "%~dp0"
 
@@ -9,7 +9,7 @@ if "%IMG%"=="" set IMG=C:\Users\Администратор\Desktop\Unreal\wc.img
 
 echo === assemble ===
 pushd src
-c:\z80\zuma\sjasmplus.exe --sym=dbg.sym main.a80
+c:\z80\zuma\sjasmplus.exe --sym=dbg.sym --lst=dbg.lst main.asm
 if errorlevel 1 (echo BUILD FAILED & popd & exit /b 1)
 popd
 

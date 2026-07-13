@@ -80,7 +80,7 @@ def boot(sym, wmf, img: Path):
 
 def main():
     sym = S.parse_sym(HERE.parent / "src" / "dbg.sym")
-    wmf = HERE.parent / "src" / "CHKDSK.WMF"
+    wmf = HERE.parent / "CHKDSK.WMF"
     copy = HERE / "test_falselost.img"
     ok = True
 

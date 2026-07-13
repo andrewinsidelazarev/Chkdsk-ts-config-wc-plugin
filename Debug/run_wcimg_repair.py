@@ -16,7 +16,7 @@ copy = HERE / "wc_repair_test.img"
 sp = importlib.util.spec_from_file_location("s", HERE / "sim_chkdsk.py")
 m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m)
 sym = m.parse_sym(HERE.parent / "src" / "dbg.sym")
-wmf = HERE.parent / "src" / "CHKDSK.WMF"
+wmf = HERE.parent / "CHKDSK.WMF"
 
 
 def log(s):
