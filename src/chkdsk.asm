@@ -782,12 +782,18 @@ fix_prev_lfn:
 ; каталогов. При переполнении ставим q_overflow и
 ; теряем элемент — тогда repair_lost ОТКАЗЫВАЕТСЯ что-либо освобождать (неполная
 ; карта достижимости иначе удалила бы живые файлы). В отличие от прежней байтовой
-; очереди на 256 слотов, 1024 слота выдерживают 1023 ожидающих каталога.
-	IFNDEF MAXDIRS
-MAXDIRS	equ	1024
+; очереди в W2, две отдельные 16-КБ страницы выдерживают 8191 ожидающий каталог.
+	IFNDEF DIRQ_PAGE0
+DIRQ_PAGE0	equ	3			; plugin page 3 -> элементы 0..4095 в окне #C000
 	ENDIF
-	ASSERT MAXDIRS > 1, "MAXDIRS must contain at least two ring slots"
-	ASSERT MAXDIRS <= 1024, "W2-resident BFS queue exceeds the reserved plugin space"
+	IFNDEF DIRQ_PAGE1
+DIRQ_PAGE1	equ	4			; plugin page 4 -> элементы 4096..8191
+	ENDIF
+	IFNDEF MAXDIRS
+MAXDIRS	equ	8192
+	ENDIF
+	ASSERT MAXDIRS == 8192, "paged BFS queue is exactly two 4096-entry pages"
+	ASSERT DIRQ_PAGE1 == DIRQ_PAGE0+1, "BFS queue pages must be consecutive"
 enqueue:
 	call	tmpclus_valid
 	ret	c					; битый каталог в очередь не кладём
@@ -798,19 +804,47 @@ enqueue:
 	jr	z,.qfull				; следующий == голова -> кольцо заполнено
 	push	hl					; сохранить следующий хвост
 	ld	hl,(q_tail)
-	add	hl,hl : add hl,hl			; *4 (запись 4 байта)
-	ld	de,queue_buf : add hl,de : ex de,hl	; DE = приёмник
+	call	queue_map_slot				; HL = адрес элемента в подключённой странице #C000
+	ex	de,hl					; DE = приёмник
 	ld	hl,v_tmp : ld bc,4 : ldir
+	call	queue_restore_w3
 	pop	hl : ld (q_tail),hl
 	ret
 .qfull	ld	a,1 : ld (q_overflow),a			; дерево шире кольца -> ремонт небезопасен
 	ret
 dequeue:
 	ld	hl,(q_head)
-	add	hl,hl : add hl,hl
-	ld	de,queue_buf : add hl,de			; HL = источник
+	call	queue_map_slot				; HL = источник в подключённой странице #C000
 	ld	de,v_curdir : ld bc,4 : ldir
+	call	queue_restore_w3
 	ld	hl,(q_head) : call queue_next : ld (q_head),hl
+	ret
+
+;--- queue_map_slot: подключить страницу элемента HL и вернуть его адрес в HL.
+;    4096 четырёхбайтовых элементов ровно заполняют одну 16-КБ страницу.
+;    Исходная физическая W3 сохраняется и затем возвращается queue_restore_w3.
+queue_map_slot:
+	ld	a,(WC_PG3) : ld (q_saved_pg3),a
+	ld	a,DIRQ_PAGE0
+	bit	4,h					; индекс >= #1000 -> вторая страница
+	jr	z,.page_ready
+	ld	a,DIRQ_PAGE1
+.page_ready
+	res	4,h					; смещение элемента внутри страницы 0..4095
+	push	hl
+	call	MNGC_PL					; API обновляет WC_PG3 и физически мапит страницу
+	pop	hl
+	add	hl,hl : add hl,hl			; индекс внутри страницы * 4
+	ld	de,#C000 : add hl,de
+	ret
+
+;--- Восстановить точную физическую страницу W3, активную до queue_map_slot.
+;    Тот же проверенный шаблон используется при клонировании WC-драйвера.
+queue_restore_w3:
+	ld	a,(q_saved_pg3)
+	ld	(WC_PG3),a
+	ld	bc,WC_PW3
+	out	(c),a
 	ret
 
 ;--- queue_next: HL = (HL + 1) mod MAXDIRS. Сохраняет DE.
@@ -1759,7 +1793,7 @@ cl_seccnt	db	0			; секторов в кластере осталось обр�
 q_head		dw	0			; 16-битная голова кольцевой очереди BFS
 q_tail		dw	0			; 16-битный хвост кольцевой очереди BFS
 q_overflow	db	0			; ставится при переполнении очереди -> ремонт НЕ должен освобождать
-queue_buf	ds	MAXDIRS*4		; кольцевой буфер очереди BFS
+q_saved_pg3	db	0			; физическая W3 на время доступа к страничной очереди
 	ALIGN	512
 sector_buf	ds	512			; основной буфер сектора (BPB / каталог / FAT)
 

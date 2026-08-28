@@ -172,6 +172,8 @@ WC_DRACT  = 0x66DD        # DRACT: активировать панель IX об
 WC_DOS_SWP = 0x401B       # WildDOSFileCore DOS_SWP: выбрать физический драйвер по A
 WC_API     = 0x6006        # plugin API dispatcher
 WC_PW0    = 0x10AF        # TS-Conf: порт страницы окна #0000
+WC_PW3    = 0x13AF        # TS-Conf: порт страницы окна #C000
+WC_PG3    = 0x6003        # WC shadow: текущая физическая страница окна #C000
 WC_DMA_STATUS = 0x27AF    # bit7=DMA active; модель исполняет WC I/O синхронно
 WC_CACHE_CFG = 0x2BAF     # CacheConfig; ChkDsk обязан оставить W0/W2/W3 uncached
 WC_PNLPG  = 0xF0          # база драйверных страниц панелей
@@ -236,6 +238,7 @@ class Sim:
         self.scratch_signature = self._driver_signature(1)
         self.plugin_page0 = 0x61
         self.mem[0x6002] = self.plugin_page0      # PG8/W2: исполняемая page0 плагина
+        self.w3_pages = {}                        # физические 16-КБ страницы окна #C000
         self.mng0_calls = []
         self.cache_cfg_writes = []
         self.dma_neutral_calls = 0
@@ -382,7 +385,7 @@ class Sim:
                 self.reg.F, self.reg.F_ = self.reg.F_, self.reg.F
                 physical = (self.plugin_page0 + page) & 0xFF
                 if func == 0x00:                  # MNGC_PL -> W3 destination
-                    self.mem[0x6003] = physical
+                    self.mem[WC_PG3] = physical
                 else:                             # MNG0_PL -> scratch source/execution
                     self._activate_pg0(physical)
                     self.mng0_calls.append(physical)
@@ -555,6 +558,9 @@ class Sim:
             self.mng0_calls.append(val & 0xFF)
             self._activate_pg0(val)
             return
+        if (port & 0xFFFF) == WC_PW3:
+            self.mem[WC_PG3] = val & 0xFF
+            return
         if low != 0x57 or not self.cs:
             return
         if self.wmode == "token":                # ждём токен начала данных
@@ -593,20 +599,38 @@ class Sim:
             self.rq = [0x00]
 
     # помощники памяти
-    def rd(self, a, n): return bytes(self.mem[a:a + n])
-    def wr(self, a, data): self.mem[a:a + len(data)] = data
-    def w16(self, a, v): self.mem[a] = v & 0xFF; self.mem[a + 1] = (v >> 8) & 0xFF
-    def u32(self, a): return struct.unpack_from("<I", self.mem, a)[0]
+    def _w3_bank(self):
+        page = self.mem[WC_PG3]
+        return self.w3_pages.setdefault(page, bytearray(0x4000))
+
+    def plugin_page_bytes(self, page, offset=0, size=0x4000):
+        """Снимок plugin-relative W3 page для тестов страничных структур."""
+        physical = (self.plugin_page0 + page) & 0xFF
+        bank = self.w3_pages.setdefault(physical, bytearray(0x4000))
+        return bytes(bank[offset:offset + size])
+
+    def rd(self, a, n): return bytes(self._read_ref((a + i) & 0xFFFF) for i in range(n))
+    def wr(self, a, data):
+        for i, value in enumerate(data):
+            self._write_ref((a + i) & 0xFFFF, value)
+    def w16(self, a, v):
+        self._write_ref(a, v & 0xFF)
+        self._write_ref((a + 1) & 0xFFFF, (v >> 8) & 0xFF)
+    def u32(self, a): return struct.unpack("<I", self.rd(a, 4))[0]
 
     # ссылки / порты
     def _read_ref(self, ref):
         if ref >= 0x10000:
             return self.in_port(ref & 0xFFFF)
+        if ref >= 0xC000:
+            return self._w3_bank()[ref - 0xC000]
         return self.mem[ref & 0xFFFF]
 
     def _write_ref(self, ref, value):
         if ref >= 0x10000:
             self.out_port(ref & 0xFFFF, value & 0xFF)
+        elif ref >= 0xC000:
+            self._w3_bank()[ref - 0xC000] = value & 0xFF
         else:
             self.mem[ref & 0xFFFF] = value & 0xFF
 
