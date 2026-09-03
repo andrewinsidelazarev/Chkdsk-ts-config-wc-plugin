@@ -12,18 +12,25 @@
 ;//  байтом кода (WC подключает его по адресу #8000).
 ;//////////////////////////////////////////////////////////////
 
-CONTENT_POS	equ	#0101		; координаты TXTPR (Y,X) для содержимого окна (внутри рамки)
-WCWIN_X		equ	16
-WCWIN_Y		equ	4
+CONTENT_POS	equ	#0101		; координаты TXTPR (Y,X) для содержимого окна (внутри рамки).
+					; Это смещение ОТНОСИТЕЛЬНО wc_win.x_pos/y_pos — TXTPR сам
+					; прибавляет их на каждый вызов, так что от положения окна
+					; не зависит и трогать не нужно.
+WCWIN_X		equ	16		; заглушка — настоящий x_pos патчится в PLUGIN (center_window)
+WCWIN_Y		equ	4		; заглушка — настоящий y_pos патчится в PLUGIN (center_window)
 SCAN_BAR_D	equ	7		; строка процентного прогресса внутри CONTENT_POS
 SCAN_BAR_E	equ	2		; #0E центрирует 41 знак в окне шириной 46: (46-41)/2
-SCAN_BAR_ADDR equ	#C000 + ((WCWIN_Y + SCAN_BAR_D) * 256) + (WCWIN_X + SCAN_BAR_E)
+					; SCAN_BAR_ADDR раньше был константой времени сборки от
+					; WCWIN_X/WCWIN_Y. Раз положение окна теперь считается в
+					; рантайме (см. center_window), адрес прогресс-бара тоже
+					; пересчитывается в рантайме — см. v_scanbar_addr.
 
 PLUGIN:
 	push	ix
 	ld	a,#01			; отключить обновление времени на TXT-экране на время плагина
 	call	INT_PL
 	pop	ix
+	call	center_window		; посчитать x_pos/y_pos окна под текущий текстовый режим WC
 	call	init_titles		; показать в заголовке устройство активной панели (IX+29)
 	di				; защитить дисковую транзакцию от прерываний
 	call	sd_init			; запомнить и замапить драйвер текущей панели
@@ -402,6 +409,70 @@ PLUGIN:
 	ret
 
 ;---------------------------------------------------------------
+; Автор патча: AlexKorochinskiy.
+; Патч динамически центрирует основное окно и окно ошибки в текущем текстовом
+; режиме Wild Commander и пересчитывает прямой экранный адрес прогресс-бара.
+;
+; center_window — вычислить x_pos/y_pos под текущий текстовый режим WC и
+;   записать их в структуры SOW (wc_win, wc_err), вместо фиксированных
+;   значений времени сборки, которые были верны только для одного
+;   конкретного режима случайно. WC знает три текстовых режима: 90x36,
+;   80x25, 80x30 (высота — WC_HEI/#600E; ширина отдельной переменной не
+;   имеет, однозначно следует из высоты). Также пересчитывает
+;   v_scanbar_addr — прямой (в обход TXTPR) адрес прогресс-бара в
+;   fat_progress, который раньше был константой сборки от старых
+;   фиксированных координат wc_win.
+;---------------------------------------------------------------
+center_window:
+	push	af : push bc : push de : push hl : push ix
+
+	ld	ix,wc_win
+	call	.center_one
+	ld	ix,wc_err
+	call	.center_one
+
+	ld	a,(wc_win+3) : add a,SCAN_BAR_D : add a,#C0
+	ld	h,a
+	ld	a,(wc_win+2) : add a,SCAN_BAR_E
+	ld	l,a
+	ld	(v_scanbar_addr),hl
+
+	pop	ix : pop hl : pop de : pop bc : pop af
+	ret
+
+; вход: IX = адрес SOW окна. Патчит (IX+2)/(IX+3) (x_pos/y_pos) по уже
+; заданным в структуре (IX+4)/(IX+5) (x_size/y_size). Клэмп в 0 вместо
+; переполнения u8, если окно вдруг шире/выше экрана.
+.center_one
+	ld	a,(WC_HEI)
+	cp	36
+	jr	c,.w80
+	ld	a,90
+	jr	.havew
+.w80	ld	a,80
+.havew	ld	b,a			; B = ширина экрана
+	ld	a,(ix+4)		; x_size
+	ld	c,a
+	ld	a,b : sub c
+	jr	c,.x0
+	srl	a
+	jr	.havex
+.x0	xor	a
+.havex	ld	(ix+2),a		; x_pos
+
+	ld	a,(WC_HEI)
+	ld	b,a			; B = высота экрана (сама HEI)
+	ld	a,(ix+5)		; y_size
+	ld	c,a
+	ld	a,b : sub c
+	jr	c,.y0
+	srl	a
+	jr	.havey
+.y0	xor	a
+.havey	ld	(ix+3),a		; y_pos
+	ret
+
+;---------------------------------------------------------------
 ; draw_report — отрисовать всё содержимое отчёта в позиции CONTENT_POS
 ;---------------------------------------------------------------
 draw_report:
@@ -434,7 +505,7 @@ fat_progress:
 	ld	de,txt_scanbar+5			; центрировать блок "NNN% <25 ячеек>" в 41 знаке
 	call	prog_pctbar
 	ld	hl,txt_scanbar
-	ld	de,SCAN_BAR_ADDR
+	ld	de,(v_scanbar_addr)
 	ld	bc,41
 	ldir					; прямой вывод строки, WC API в FAT-цикле не трогаем
 	pop	hl : pop de : pop bc : pop af
@@ -1770,6 +1841,8 @@ prog_lbl	dw	0			; -> 11-символьная метка прогресса (s_ch
 prog_hasm	db	0			; 1 = показывать процент + бар, 0 = только сырой счётчик
 prog_swap	db	0			; 1 = страница bitmap в #C000 (обход) -> prog_redraw свопает экран; 0 = экран уже замаплен
 prog_dst	dw	0			; адрес начала блока "NNN% <бар>" для общего примитива
+v_scanbar_addr	dw	0			; адрес прогресс-бара в fat_progress (#C000+...), считается
+						; в рантайме от wc_win.x_pos/y_pos — см. center_window
 v_winlo		ds	4			; нижняя граница текущего окна кластеров
 v_rel		ds	4			; смещение кластера внутри окна (bm_addr)
 v_bmc		ds	4			; кластер для bm_set/bm_test/bm_addr
