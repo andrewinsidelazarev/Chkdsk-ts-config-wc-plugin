@@ -42,6 +42,8 @@ def reset_queue(sim: S.Sim) -> None:
     sim.w16(SYM["q_head"], 0)
     sim.w16(SYM["q_tail"], 0)
     sim.mem[SYM["q_overflow"]] = 0
+    sim.mem[SYM["rec_ok"]] = 1                  # запись о каталоге настоящая и лежит не там, где
+    sim.mem[SYM["dir_solid"]] = 1               # старые: так делает dir_walk
     put32(sim, "v_allocunits", 100_000)
 
 
@@ -123,7 +125,7 @@ def main() -> int:
     capacity = SYM["MAXDIRS"]
     print(f"MAXDIRS={capacity}, usable={capacity - 1}")
     check("очередь на 8192 слота собрана", capacity == 8192)
-    check("WMF резервирует 5 страниц плагина", WMF.read_bytes()[34] == 5)
+    check("WMF резервирует 10 страниц плагина", WMF.read_bytes()[34] == 10)
     check("очередь использует plugin pages 3/4",
           SYM["DIRQ_PAGE0"] == 3 and SYM["DIRQ_PAGE1"] == 4)
 
@@ -173,6 +175,18 @@ def main() -> int:
     check("W3 восстановлена после всех операций", sim.mem[S.WC_PG3] == saved_pg3)
     check("страница bitmap не повреждена очередью",
           sim.plugin_page_bytes(bitmap_page, 0, len(bitmap_marker)) == bitmap_marker)
+
+    reset_queue(sim)
+    sim.mem[SYM["rec_ok"]] = 0
+    enqueue(sim, 0x12345)
+    sim.mem[SYM["rec_ok"]] = 1
+    enqueue(sim, 0x12346)
+    check("у старой записи о каталоге в очереди отмечен старший бит, у настоящей — нет",
+          [dequeue(sim), dequeue(sim)] == [0x80012345, 0x12346])
+    sim.mem[SYM["dir_solid"]] = 0
+    enqueue(sim, 0x12347)
+    sim.mem[SYM["dir_solid"]] = 1
+    check("у записи, которая лежит там же, где старые, отмечен бит 28", dequeue(sim) == 0x10012347)
 
     print("=== C. полный dir_walk по искусственному FAT32 с 1100 каталогами ===")
     with tempfile.TemporaryDirectory() as temp_dir:

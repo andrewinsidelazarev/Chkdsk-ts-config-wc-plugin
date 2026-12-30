@@ -73,7 +73,7 @@ def boot(sym, wmf, img: Path):
     """PLUGIN до .wait (скан + отчёт). Возвращает живой Sim."""
     sim = S.Sim(wmf, img=img, writable=True)
     sim.reg.PC = sym["PLUGIN"]
-    sim.reg.SP = 0xBF00
+    sim.reg.SP = 0x5F00
     sim.run_until_pc(sym["PLUGIN.wait"], max_steps=20_000_000)
     return sim
 

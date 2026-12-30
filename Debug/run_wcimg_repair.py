@@ -48,7 +48,7 @@ def main():
     log("Z80: report scan (run to .wait) ... [~8 min]")
     t = time.time()
     sim = m.Sim(wmf, img=copy, writable=True)
-    sim.reg.PC = sym["PLUGIN"]; sim.reg.SP = 0xBF00
+    sim.reg.PC = sym["PLUGIN"]; sim.reg.SP = 0x5F00
     steps = sim.run_until_pc(sym["PLUGIN.wait"], max_steps=400_000_000)
     lost_before = sim.u32(sym["v_lost"])
     log(f"  report done: {steps} steps, {time.time()-t:.0f}s  v_lost={lost_before} v_free={sim.u32(sym['v_free'])}")

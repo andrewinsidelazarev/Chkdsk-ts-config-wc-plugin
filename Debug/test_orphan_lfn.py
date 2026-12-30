@@ -54,7 +54,7 @@ def main():
 
         # --- детект: полный скан, читаем v_orphlfn ---
         sim = S.Sim(wmf, img=copy, writable=True)
-        sim.reg.PC = sym["PLUGIN"]; sim.reg.SP = 0xBF00
+        sim.reg.PC = sym["PLUGIN"]; sim.reg.SP = 0x5F00
         sim.run_until_pc(sym["PLUGIN.wait"], max_steps=20_000_000)
         got = sim.u32(sym["v_orphlfn"])
         print(f"detect: v_orphlfn={got} (expect {expected})")
@@ -110,7 +110,7 @@ def main():
 
         # повторный скан: осиротевших записей LFN не должно остаться
         sim2 = S.Sim(wmf, img=copy)
-        sim2.reg.PC = sym["PLUGIN"]; sim2.reg.SP = 0xBF00
+        sim2.reg.PC = sym["PLUGIN"]; sim2.reg.SP = 0x5F00
         sim2.run_until_pc(sym["PLUGIN.wait"], max_steps=20_000_000)
         residual = sim2.u32(sym["v_orphlfn"])
         print(f"  rescan after repair: v_orphlfn={residual} (expect 0)")

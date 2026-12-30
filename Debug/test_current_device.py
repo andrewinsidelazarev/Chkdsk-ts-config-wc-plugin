@@ -21,6 +21,13 @@
   D. Независимость от core-vars. На том же образе портим core-переменную геометрии:
      ChkDsk не должен её использовать, должен дойти до отчёта и НЕ записать на диск.
 
+  E. Обе панели и сам плагин — на диске Nemo IDE: SD в этом сеансе нет.
+
+  F. На странице левой панели остался драйвер SD, а панель — уже на Nemo IDE: ChkDsk обязан
+     распаковать драйвер заново по номеру устройства.
+
+  G. DEVINI драйвера: один раз для дисков IDE, ни разу для SD на Z-Controller; отказ — окно ошибки.
+
 Запуск: python test_current_device.py
 """
 import struct
@@ -128,7 +135,7 @@ def main():
     # --- A. Fallback: у несмонтированной панели нет достоверного ADDTOP ---
     print("=== A. MBR fallback for unmounted panel (first FAT32 P1) ===")
     sim = S.Sim(wmf, img=img, mount_lba=p2_lba, panel_initialized=False)
-    sim.reg.PC = sym["PLUGIN"]; sim.reg.SP = 0xBF00
+    sim.reg.PC = sym["PLUGIN"]; sim.reg.SP = 0x5F00
     sim.run_until_pc(sym["PLUGIN.wait"], max_steps=30_000_000)
     files = sim.u32(sym["v_filecnt"])
     part = sim.u32(sym["part_lba"])
@@ -148,7 +155,7 @@ def main():
 
     # контроль: авто-режим (как старая логика) взял бы первый FAT32 = P1 (3 файла)
     sim2 = S.Sim(wmf, img=img)                     # mount_lba=None -> авто (первый FAT32)
-    sim2.reg.PC = sym["PLUGIN"]; sim2.reg.SP = 0xBF00
+    sim2.reg.PC = sym["PLUGIN"]; sim2.reg.SP = 0x5F00
     sim2.run_until_pc(sym["PLUGIN.wait"], max_steps=30_000_000)
     files1 = sim2.u32(sym["v_filecnt"])
     print(f"  control auto-mount first-FAT32 -> files={files1} (P1=3)")
@@ -158,7 +165,7 @@ def main():
     # --- B. Текущая панель: #0000 стартует на P1, panel driver-page смонтирована на P2 ---
     print("=== B. active panel driver-page remap (IX -> P2, initial #0000 -> P1) ===")
     sim_panel = S.Sim(wmf, img=img, mount_lba=p1_lba, panel_mount_lba=p2_lba, panel_drvpg=1, panel_dev=3)
-    sim_panel.reg.PC = sym["PLUGIN"]; sim_panel.reg.SP = 0xBF00
+    sim_panel.reg.PC = sym["PLUGIN"]; sim_panel.reg.SP = 0x5F00
     sim_panel.run_until_pc(sym["PLUGIN.wait"], max_steps=30_000_000)
     files_panel = sim_panel.u32(sym["v_filecnt"])
     part_panel = sim_panel.u32(sym["part_lba"])
@@ -179,18 +186,18 @@ def main():
           sim_panel.seldev_calls == [])
     check("после операций окно 0 закрыто", sim_panel.active_pg0 == 0)
     check("sd_init распаковывает правильное семейство через DOS_SWP(3)", 3 in sim_panel.dos_swp_calls)
-    check("sd_init не делает повторный DEVINI выбранного драйвера", sim_panel.devini_calls == 0)
+    check("sd_init не вызывает DEVINI ядра (#4003): диск уже выбран панелью", sim_panel.devini_calls == 0)
     check("заголовок показывает номер устройства активной панели", title_dev == "3")
-    check("заголовок показывает driver-page активной панели", title_pg == f"{target_pg:02X}")
+    check("отладочные байты за заголовком: driver-page активной панели (на экран не выводятся)", title_pg == f"{target_pg:02X}")
     check("ChkDsk не вызывает WC_HDD при ремапе панели", sim_panel.hdd_calls == 0)
     check("ChkDsk не сбрасывает panel[+28] после проверки", panel_init == 1)
     check("ChkDsk использует ADDTOP активной панели и проверяет P2", part_panel == p2_lba and files_panel == 7)
     sim_panel.sdf.close()
 
-    # --- C. Несколько устройств подряд: Nemo -> restore -> SD ---
-    print("=== C. sequential devices in one WC session (Nemo -> SD) ===")
+    # --- C. Несколько устройств подряд: SMUC -> restore -> SD ---
+    print("=== C. sequential devices in one WC session (SMUC -> SD) ===")
     sim_seq = S.Sim(wmf, img=img, mount_lba=p1_lba, panel_mount_lba=p2_lba, panel_drvpg=1, panel_dev=3)
-    sim_seq.reg.PC = sym["PLUGIN"]; sim_seq.reg.SP = 0xBF00
+    sim_seq.reg.PC = sym["PLUGIN"]; sim_seq.reg.SP = 0x5F00
     sim_seq.run_until_pc(sym["PLUGIN.wait"], max_steps=30_000_000)
     first_files = sim_seq.u32(sym["v_filecnt"])
     sim_seq.call(sym["wc_restore_panel"], max_steps=2_000_000)
@@ -199,14 +206,14 @@ def main():
     sim_seq.mem[S.PANEL_ADDR + S.PANEL_DEV] = S.WC_DEV_SDZC
     sim_seq.mem[S.WC_BLKT] = 0x5A
     sim_seq.reg.IX = S.PANEL_ADDR
-    sim_seq.reg.PC = sym["PLUGIN"]; sim_seq.reg.SP = 0xBF00
+    sim_seq.reg.PC = sym["PLUGIN"]; sim_seq.reg.SP = 0x5F00
     sim_seq.run_until_pc(sym["PLUGIN.wait"], max_steps=30_000_000)
     second_files = sim_seq.u32(sym["v_filecnt"])
     second_blkt = sim_seq.mem[S.WC_BLKT]
     second_dev = chr(sim_seq.mem[sym["txt_hdr_dev"]])
     print(f"  first_files={first_files}   second_files={second_files}   dos_swp={sim_seq.dos_swp_calls}   second_blkt={second_blkt}   second_title_dev={second_dev}   active_pg0=#{sim_seq.active_pg0:02X}")
     check("оба запуска распаковывают семейство через DOS_SWP", 3 in sim_seq.dos_swp_calls and 1 in sim_seq.dos_swp_calls)
-    check("Nemo -> SD не наследует cache state предыдущего DMA",
+    check("SMUC -> SD не наследует cache state предыдущего DMA",
           sim_seq.cache_cfg_writes and set(sim_seq.cache_cfg_writes) == {2})
     check("после DOS_SWP SD-запуска BLKT восстановлен из SDBSF", second_blkt == sim_seq.mem[S.WC_SDBSF])
     check("первый запуск проверил P2 активной SMUC-панели", first_files == 7)
@@ -219,7 +226,7 @@ def main():
     print("=== D. corrupted core-vars ignored, no writes ===")
     before = img.read_bytes()
     sim3 = S.Sim(wmf, img=img, writable=True, mount_lba=p2_lba, corrupt_core_fatsz=True)
-    sim3.reg.PC = sym["PLUGIN"]; sim3.reg.SP = 0xBF00
+    sim3.reg.PC = sym["PLUGIN"]; sim3.reg.SP = 0x5F00
     try:
         sim3.run_until_pc(sym["PLUGIN.wait"], max_steps=30_000_000)
         reached_report = True
@@ -236,14 +243,14 @@ def main():
                      panel_drvpg=0, panel_dev=0)
     sim_nemo._install_driver_page(1, p1_lba)
     sim_nemo._set_driver_page_device(1, 0)
-    sim_nemo.reg.PC = sym["PLUGIN"]; sim_nemo.reg.SP = 0xBF00
+    sim_nemo.reg.PC = sym["PLUGIN"]; sim_nemo.reg.SP = 0x5F00
     sim_nemo.run_until_pc(sym["PLUGIN.wait"], max_steps=30_000_000)
     nemo_sig = chr(sim_nemo.mem[sym["txt_hdr_sig"]])
     nemo_files = sim_nemo.u32(sym["v_filecnt"])
     print(f"  family={nemo_sig} selected_device={sim_nemo.selected_device} dos_swp={sim_nemo.dos_swp_calls} files={nemo_files}")
     check("DOS_SWP(0) распаковал Nemo-семейство на scratch", nemo_sig == "N" and 0 in sim_nemo.dos_swp_calls)
     check("Nemo-only запуск дошёл до отчёта", nemo_files == 3)
-    check("на экране присутствует новый hardware build marker H4",
+    check("отладочные байты за заголовком: метка сборки H4 (на экран не выводится)",
           bytes(sim_nemo.mem[sym["txt_hdr_sig"] + 2:sym["txt_hdr_sig"] + 4]) == b"H4")
     sim_nemo.sdf.close()
 
@@ -262,7 +269,7 @@ def main():
     sim_stale._write_family_on_active_page(S.WC_PNLPG, S.WC_DEV_SDZC)
     stale_sig_before = bytes(sim_stale.mem[S.WC_SELDEV:S.WC_SELDEV + 6]).hex()
     print(f"  panel #F0 family before plugin: {stale_sig_before} (DSDZC, stale)")
-    sim_stale.reg.PC = sym["PLUGIN"]; sim_stale.reg.SP = 0xBF00
+    sim_stale.reg.PC = sym["PLUGIN"]; sim_stale.reg.SP = 0x5F00
     sim_stale.run_until_pc(sym["PLUGIN.wait"], max_steps=30_000_000)
     stale_sig = chr(sim_stale.mem[sym["txt_hdr_sig"]])
     stale_files = sim_stale.u32(sym["v_filecnt"])
@@ -271,6 +278,31 @@ def main():
     check("stale-DSDZC сценарий распаковал Nemo (N), не остался на Z", stale_sig == "N")
     check("stale-DSDZC сценарий дошёл до отчёта (3 файла)", stale_files == 3)
     sim_stale.sdf.close()
+
+    # --- G. DEVINI драйвера (#3803): дискам IDE обязателен (LBA или CHS решает он), SD на Z-Controller не нужен.
+    #    У SD в NeoGS свой вызов (wc_dev.asm), здесь его не проверяют ---
+    print("=== G. driver DEVINI on scratch: IDE, not Z-Controller SD, failure -> error window ===")
+    shifted = {0: "C3 CF 39 C3 EA 39", 3: "C3 CF 39 C3 F1 39"}   # WC Improved 2026-11-18..12-13
+    for dev, name, sig in ((0, "N", None), (3, "S", None), (1, "Z", None),
+                           (0, "N", shifted[0]), (3, "S", shifted[3])):
+        sim_ini = S.Sim(wmf, img=img, mount_lba=p1_lba, panel_mount_lba=p1_lba, panel_dev=dev)
+        if sig:
+            sim_ini._driver_signature = lambda device, s=sig: bytes.fromhex(s)
+        sim_ini.reg.PC = sym["PLUGIN"]; sim_ini.reg.SP = 0x5F00
+        sim_ini.run_until_pc(sym["PLUGIN.wait"], max_steps=30_000_000)
+        kind, files_ini = chr(sim_ini.mem[sym["txt_hdr_sig"]]), sim_ini.u32(sym["v_filecnt"])
+        check(f"устройство {dev}, входы {sig or 'штатные'}: семейство {name}, 3 файла",
+              kind == name and files_ini == 3)
+        check(f"устройство {dev}: DEVINI драйвера {'один раз' if dev != 1 else 'не вызван'}",
+              sim_ini.drvini_calls == ([dev] if dev != 1 else []))
+        sim_ini.sdf.close()
+    sim_bad = S.Sim(wmf, img=img, mount_lba=p1_lba, panel_mount_lba=p1_lba, panel_dev=0)
+    sim_bad.drvini_fail = True
+    sim_bad.reg.PC = sym["PLUGIN"]; sim_bad.reg.SP = 0x5F00
+    sim_bad.run_until_pc(sym["PLUGIN.err_read"], max_steps=1_000_000)
+    check("отказ DEVINI: окно ошибки", True)
+    check("отказ DEVINI: повторной инициализации нет", sim_bad.drvini_calls == [0])
+    sim_bad.sdf.close()
 
     try:
         img.unlink()

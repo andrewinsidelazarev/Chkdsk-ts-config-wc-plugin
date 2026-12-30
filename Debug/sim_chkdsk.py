@@ -199,7 +199,7 @@ class Sim:
         self.mem[0x8000:0x8000 + len(code)] = code
         self.mem[0x6006] = 0xC9                  # _WCAPI -> RET (API WC замокан как no-op)
         self.mem[WC_MNG0] = 0xC9                 # RET-фоллбэк; эффект MNG0 перехватывается
-        self.reg.SP = 0xBF00
+        self.reg.SP = 0x5F00
         self.reg.IX = PANEL_ADDR                 # WC вызывает плагин с IX = структура текущей панели
         self.mem[PANEL_ADDR + PANEL_DRVPG] = panel_drvpg & 0xFF
         self.mem[PANEL_ADDR + PANEL_INIT] = 1 if panel_initialized else 0
@@ -246,6 +246,8 @@ class Sim:
         self.dract_calls = 0
         self.dos_swp_calls = []
         self.devini_calls = 0
+        self.drvini_calls = []                    # DEVINI драйвера (#3803): какие устройства
+        self.drvini_fail = False                  # диска нет / геометрия не годится
         self.hdd_calls = 0
         self.driver_devices = {}
         if self.sdf is not None:
@@ -455,6 +457,17 @@ class Sim:
             self.reg.condition.C = 0
             self._wc_ret()
             return True
+        if pc == WC_DRVINI:                       # DEVINI драйвера на scratch, Z = диск готов
+            self.drvini_calls.append(self.hardware_device)
+            # Ответ IDENTIFY остаётся в LOBU (#3000): диск с LBA, размер — слова 60 и 61.
+            self.mem[0x3000:0x3200] = bytes(512)
+            self.mem[0x3000 + 99] = 0x02
+            struct.pack_into("<I", self.mem, 0x3000 + 120, 0x0FFFFFFF)
+            self.reg.A = 1 if self.drvini_fail else 0
+            self.reg.condition.Z = 0 if self.drvini_fail else 1
+            self.reg.condition.C = 0
+            self._wc_ret()
+            return True
         if pc == WC_HDD:
             self.hdd_calls += 1
             self._activate_pg0(self.active_pg0)
@@ -539,6 +552,8 @@ class Sim:
             return 0                              # все мок-операции DMA синхронны
         if (port & 0xFF) == 0x57:
             return self.rq.pop(0) if self.rq else 0xFF
+        if (port & 0xFFFF) in (0x00F0, 0xFFBE):   # состояние диска IDE (Nemo, SMUC): готов, ошибок нет
+            return 0x50
         return 0xFF
 
     def out_port(self, port, val):
@@ -693,7 +708,7 @@ def main():
     try:
         sim = Sim(wmf, img=IMG)
         sim.reg.PC = sym["PLUGIN"]
-        sim.reg.SP = 0xBF00
+        sim.reg.SP = 0x5F00
         steps = sim.run_until_pc(sym["PLUGIN.wait"], max_steps=20_000_000)
         print(f"  reached .show in {steps} steps (SD read + FAT scan OK)")
         for label in ("txt_space", "txt_unit", "txt_units", "txt_avail", "txt_aunits"):
@@ -758,7 +773,7 @@ def main():
                 return f.read(fatsz * 512)
         fatA = read_fat(copy)
         sim = Sim(wmf, img=copy, writable=True)
-        sim.reg.PC = sym["PLUGIN"]; sim.reg.SP = 0xBF00
+        sim.reg.PC = sym["PLUGIN"]; sim.reg.SP = 0x5F00
         sim.run_until_pc(sym["PLUGIN.wait"], max_steps=20_000_000)
         lost_before = sim.u32(sym["v_lost"])
         sim.call(sym["repair_lost"], max_steps=20_000_000)

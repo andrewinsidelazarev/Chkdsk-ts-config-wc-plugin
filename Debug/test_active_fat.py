@@ -49,7 +49,7 @@ def clean_seeded_lost(img: bytearray):
 def boot(sym, wmf: Path, image: Path):
     sim = S.Sim(wmf, img=image, writable=True)
     sim.reg.PC = sym["PLUGIN"]
-    sim.reg.SP = 0xBF00
+    sim.reg.SP = 0x5F00
     sim.run_until_pc(sym["PLUGIN.wait"], max_steps=30_000_000)
     return sim
 
